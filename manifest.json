@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "auxxed.printer",
+  "name": "Printer",
+  "version": "1.0.0",
+  "author": "Auxxed",
+  "license": "MIT",
+  "description": "Your printer in the bar: an icon that lights while something prints or scans and changes when the printer needs paper, ink or a jam cleared. The panel shows the ink levels, scans a page from the glass or the feeder straight into Pictures/Scanned, prints a file you pick, photocopies what is on the scanner, and lists what is waiting to print with a cancel button on each job.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Printer",
+    "description": "Ink, one-click scanning, printing and the print queue for the default printer. Left click opens the panel, middle click scans. It reads the printer over plain IPP and eSCL on the local network, the same way the print queue does; nothing leaves the network. Settings: alerts and colour or black and white (in the panel); lowInk and queue in shell.json.",
+    "category": "System",
+    "aliases": [
+      "printer",
+      "print",
+      "scanner",
+      "scan",
+      "copy",
+      "ink",
+      "cups",
+      "queue"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "alerts": true,
+      "gray": false,
+      "lowInk": 15,
+      "queue": ""
+    },
+    "schema": [
+      {
+        "key": "alerts",
+        "type": "boolean",
+        "label": "Alerts",
+        "description": "A notification when ink runs low, paper runs out or something jams"
+      },
+      {
+        "key": "gray",
+        "type": "boolean",
+        "label": "Black and white",
+        "description": "Print without the colour ink"
+      },
+      {
+        "key": "lowInk",
+        "type": "number",
+        "label": "Low ink at",
+        "description": "The percentage at which a cartridge counts as low (1-50)"
+      },
+      {
+        "key": "queue",
+        "type": "string",
+        "label": "Print queue",
+        "description": "The CUPS queue to show. Empty follows the default printer."
+      }
+    ]
+  }
+}

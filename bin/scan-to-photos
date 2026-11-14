@@ -1,0 +1,111 @@
+#!/usr/bin/bash
+# scan-to-photos — scan from the Canon TR4700 into ~/Pictures/Scanned.
+#
+#   scan-to-photos            feeder if it has paper in it, otherwise the glass
+#   scan-to-photos glass      force the glass
+#   scan-to-photos feeder     force the top feeder (every page in it)
+#   scan-to-photos glass alien-card   same, saved as alien-card.jpg instead of a date and time
+#
+# Each page is trimmed to the edges of the paper and saved as a JPEG named by date and time.
+# Overrides: SCAN_DPI (default 300), SCAN_DEVICE, SCAN_HOST.
+set -u
+
+DEV="${SCAN_DEVICE:-airscan:e0:Canon TR4700 series}"
+HOST="${SCAN_HOST:-cED58D900000.local}"
+DPI="${SCAN_DPI:-300}"
+OUT="$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")/Scanned"
+LID='rgb(226,231,225)'   # colour of the inside of the lid, as this scanner sees it
+
+say() { # title, body, [image]
+  echo "$1: $2"
+  command -v notify-send >/dev/null && notify-send -a "Scanner" ${3:+-i "$3"} "$1" "$2" 2>/dev/null
+  return 0
+}
+
+# Trim a scan to the paper. $1 in, $2 out (jpg), $3 = glass|feeder.
+# Finds everything that is not background (the lid on the glass, the white backing in the feeder)
+# on a small copy, then crops the full-size scan to that box. Keeps the whole scan when
+# nothing sensible is found, so a scan is never lost to a bad guess.
+crop_to_paper() {
+  local in="$1" out="$2" ref fuzz geo sw sh w h x y
+  if [ "$3" = glass ]; then ref="$LID"; fuzz=2.5%; else ref=white; fuzz=3%; fi
+  # Paper counts if it is grainy (the lid and the feeder backing are perfectly smooth) or if its
+  # colour differs from the background. Colour alone misses white paper, which matches the lid.
+  geo=$(magick "$in" -resize 50% \
+          \( -clone 0 -colorspace gray -statistic StandardDeviation 3x3 -threshold 0.5% \
+             -filter Box -resize 25% -threshold 25% \) \
+          \( -clone 0 -resize 25% -alpha set -fuzz "$fuzz" -transparent "$ref" -alpha extract \) \
+          -delete 0 -compose Lighten -composite -compose Over -morphology Open Square:2 \
+          -shave 5x5 -bordercolor black -border 5 \
+          -format '%@ %w %h' info: 2>/dev/null | tail -1)
+  if [[ "$geo" =~ ^([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
+    w=${BASH_REMATCH[1]}; h=${BASH_REMATCH[2]}; x=${BASH_REMATCH[3]}; y=${BASH_REMATCH[4]}
+    sw=${BASH_REMATCH[5]}; sh=${BASH_REMATCH[6]}
+    if (( w * h * 100 >= sw * sh * 3 )); then
+      local x2=$(( x + w )) y2=$(( y + h )) pad=2
+      # touching the ignored frame means the paper runs to the edge of the scan
+      (( x <= 6 )) && x=0 || x=$(( x - pad ))
+      (( y <= 6 )) && y=0 || y=$(( y - pad ))
+      (( x2 >= sw - 6 )) && x2=$sw || x2=$(( x2 + pad ))
+      (( y2 >= sh - 6 )) && y2=$sh || y2=$(( y2 + pad ))
+      magick "$in" -set option:crop "%[fx:w*($x2-$x)/$sw]x%[fx:h*($y2-$y)/$sh]+%[fx:w*$x/$sw]+%[fx:h*$y/$sh]" \
+        -crop '%[crop]' +repage -quality 92 "$out" 2>/dev/null && return 0
+    fi
+  fi
+  magick "$in" -quality 92 "$out"
+}
+
+# Test hook: scan-to-photos --crop-file IN OUT glass|feeder
+if [ "${1:-}" = --crop-file ]; then crop_to_paper "$2" "$3" "$4"; exit $?; fi
+
+src="${1:-auto}"
+if [ "$src" = auto ]; then
+  status=$(curl -s -m 8 "http://$HOST/eSCL/ScannerStatus" 2>/dev/null)
+  case "$status" in
+    *ScannerAdfJam*)    say "Scanner jammed" "Open the feeder cover, pull the page out, press OK on the printer, then scan again."; exit 1 ;;
+    *ScannerAdfLoaded*) src=feeder ;;
+    *)                  src=glass ;;
+  esac
+fi
+
+mkdir -p "$OUT" || { say "Scan failed" "Cannot create $OUT"; exit 1; }
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+if [ "$src" = feeder ]; then
+  err=$(scanimage -d "$DEV" --source ADF --mode Color --resolution "$DPI" -x 215.9 -y 279.4 \
+          --format=png --batch="$tmp/p%03d.png" 2>&1)
+else
+  err=$(scanimage -d "$DEV" --source Flatbed --mode Color --resolution "$DPI" \
+          --format=png -o "$tmp/p001.png" 2>&1)
+fi
+
+shopt -s nullglob
+pages=("$tmp"/p*.png)
+if [ ${#pages[@]} -eq 0 ]; then
+  case "$err" in
+    *jam*) say "Scanner jammed" "Open the feeder cover, pull the page out, press OK on the printer, then scan again." ;;
+    *)     say "Scan failed" "$(echo "$err" | tail -1)" ;;
+  esac
+  exit 1
+fi
+
+# Optional second argument: a name for the file. Without one, the date and time is used.
+base=$(printf '%s' "${2:-}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//; s/\.jpg$//')
+[ -n "$base" ] || base="scan-$(date +%F_%H-%M-%S)"
+while [ -e "$OUT/$base.jpg" ] || [ -e "$OUT/$base-p1.jpg" ]; do base="$base-2"; done
+saved=()
+n=0
+for p in "${pages[@]}"; do
+  n=$(( n + 1 ))
+  if [ ${#pages[@]} -gt 1 ]; then name="$base-p$n.jpg"; else name="$base.jpg"; fi
+  crop_to_paper "$p" "$OUT/$name" "$src" && saved+=("$OUT/$name")
+done
+
+if [ ${#saved[@]} -eq 0 ]; then say "Scan failed" "Could not save into $OUT"; exit 1; fi
+if [ ${#saved[@]} -eq 1 ]; then
+  say "Scan saved" "$(basename "${saved[0]}") in Pictures/Scanned" "${saved[0]}"
+else
+  say "${#saved[@]} pages scanned" "Saved in Pictures/Scanned" "${saved[0]}"
+fi
+printf '%s\n' "${saved[@]}"
