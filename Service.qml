@@ -66,11 +66,12 @@ Item {
 
   // ----------------------------------------------------------------- poll
 
+  property bool stopping: false
   property string statusBuf: ""
 
   function refresh() {
     // The scanner is busy during a scan; the next look happens when it ends.
-    if (statusProc.running || scanning) return
+    if (stopping || statusProc.running || scanning) return
     statusBuf = ""
     var args = ["status"]
     if (status.uri !== "") args = args.concat(["--uri", status.uri])
@@ -83,13 +84,14 @@ Item {
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
-        if (root.statusBuf.length + chunk.length <= root.maxReply) root.statusBuf += chunk
+        if (root && root.statusBuf.length + chunk.length <= root.maxReply) root.statusBuf += chunk
       }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var next = P.cleanStatus(root.parse(root.statusBuf))
       root.statusBuf = ""
-      if (!next.ok) return
+      if (root.stopping || !next.ok) return
       root.status = next
       root.ready = true
       root.statusAt = Date.now()
@@ -99,16 +101,18 @@ Item {
 
   // A lookup that hangs (the printer just went to sleep) is given up.
   Timer {
+    id: statusDeadline
     interval: 20000
     running: statusProc.running
     onTriggered: statusProc.signal(15)
   }
 
   Timer {
+    id: pollTimer
     interval: P.pollInterval(root.status, root.watching, root.ready)
     running: !root.scanning
     repeat: true
-    onTriggered: root.refresh()
+    onTriggered: if (root) root.refresh()
   }
 
   // ----------------------------------------------------------------- scan
@@ -138,20 +142,22 @@ Item {
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
-        if (root.scanBuf.length + chunk.length <= 16384) root.scanBuf += chunk
+        if (root && root.scanBuf.length + chunk.length <= 16384) root.scanBuf += chunk
       }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var result = P.scanResult(root.scanBuf, exitCode, root.status.scanDir)
       root.scanBuf = ""
       root.scanning = false
+      if (root.stopping) return
       root.scanMessage = result.message
       root.scanFailed = !result.ok
       // A copy prints what was just scanned, page by page, at its real size.
       var copy = root.copyAfterScan
       root.copyAfterScan = false
       if (copy && result.ok) {
-        root.printWaiting = result.paths.map(function(p) { return { path: p, copy: true } })
+        root.printWaiting = root.printWaiting.concat(result.paths.map(function(p) { return { path: p, copy: true } }))
         root.printNext()
       }
       root.refresh()
@@ -161,15 +167,17 @@ Item {
   // A feeder full of pages at 300 dpi takes minutes; a stuck scan does not
   // hold the button forever.
   Timer {
+    id: scanDeadline
     interval: 600000
     running: scanProc.running
     onTriggered: scanProc.signal(15)
   }
 
   Timer {
+    id: scanMessageTimer
     interval: 20000
     running: root.scanMessage !== "" && !root.scanFailed
-    onTriggered: root.scanMessage = ""
+    onTriggered: if (root) root.scanMessage = ""
   }
 
   function openScan(path) {
@@ -219,13 +227,15 @@ Item {
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
-        if (root.pickBuf.length + chunk.length <= 4096) root.pickBuf += chunk
+        if (root && root.pickBuf.length + chunk.length <= 4096) root.pickBuf += chunk
       }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var path = exitCode === 0 ? P.pickedPath(root.pickBuf) : ""
       root.pickBuf = ""
       root.picking = false
+      if (root.stopping) return
       // Exit 1 is "nothing picked": a decision, not an error.
       if (path !== "") root.printFile(path, false)
       else if (exitCode !== 0 && exitCode !== 1) root.say("The file chooser did not open", true)
@@ -262,12 +272,14 @@ Item {
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
-        if (root.printBuf.length + chunk.length <= 16384) root.printBuf += chunk
+        if (root && root.printBuf.length + chunk.length <= 16384) root.printBuf += chunk
       }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var msg = root.parse(root.printBuf)
       root.printBuf = ""
+      if (root.stopping) return
       var ok = !!msg && msg.ok === true
       root.say(msg ? (ok ? msg.message : msg.error) : "The bridge stopped unexpectedly", !ok)
       // The panel has usually closed behind the file chooser, so say it aloud too.
@@ -284,6 +296,7 @@ Item {
   }
 
   Timer {
+    id: printDeadline
     interval: 45000
     running: printProc.running
     onTriggered: printProc.signal(15)
@@ -317,13 +330,15 @@ Item {
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
-        if (root.cancelBuf.length + chunk.length <= 16384) root.cancelBuf += chunk
+        if (root && root.cancelBuf.length + chunk.length <= 16384) root.cancelBuf += chunk
       }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var msg = root.parse(root.cancelBuf)
       root.cancelBuf = ""
       root.cancelling = 0
+      if (root.stopping) return
       var ok = !!msg && msg.ok === true
       root.say(msg ? (ok ? msg.message : msg.error) : "The bridge stopped unexpectedly", !ok)
       root.refresh()
@@ -331,15 +346,17 @@ Item {
   }
 
   Timer {
+    id: cancelDeadline
     interval: 15000
     running: cancelProc.running
     onTriggered: cancelProc.signal(15)
   }
 
   Timer {
+    id: noticeTimer
     interval: 6000
     running: root.notice !== ""
-    onTriggered: root.notice = ""
+    onTriggered: if (root) root.notice = ""
   }
 
   // --------------------------------------------------------------- alerts
@@ -364,9 +381,17 @@ Item {
     }
   }
 
-  Component.onCompleted: Qt.callLater(refresh)
+  Component.onCompleted: Qt.callLater(function() { if (root) root.refresh() })
 
   Component.onDestruction: {
+    stopping = true
+    pollTimer.stop()
+    statusDeadline.stop()
+    scanDeadline.stop()
+    scanMessageTimer.stop()
+    printDeadline.stop()
+    cancelDeadline.stop()
+    noticeTimer.stop()
     if (statusProc.running) statusProc.signal(15)
     if (cancelProc.running) cancelProc.signal(15)
     if (pickProc.running) pickProc.signal(15)

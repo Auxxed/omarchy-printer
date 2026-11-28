@@ -145,6 +145,7 @@ class Qml(unittest.TestCase):
         for path in sources(".qml"):
             text = path.read_text()
             self.assertIsNone(re.search(r"(?<![\w.])Color\.[a-z]", text), f"{path.name}: bare Color.x is undefined on Qt 6.12")
+            self.assertIsNone(re.search(r"\bduration\s*:\s*\d+\b", text), f"{path.name}: wrap animation durations in Style.duration(...)")
             self.assertNotIn("Text.RichText", text)
             self.assertNotIn("Text.StyledText", text)
             self.assertNotIn("Text.MarkdownText", text)
