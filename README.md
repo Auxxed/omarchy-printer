@@ -1,4 +1,20 @@
-# Printer for Omarchy
+# Printer (for Linux & Omarchy)
+
+**CUPS printer ink levels, one-click scanning, photocopies, and print queue control — as an Omarchy bar widget or standalone Linux CLI / Waybar helper.**
+
+### Key Use Cases
+- **At-a-Glance Ink & Error Alerts** — Monitor cartridge percentages (including tri-color bars) and get desktop notifications once when ink runs low or paper jams.
+- **One-Click Scan & Photocopy** — Auto-detects document feeder vs. flatbed glass, trims scanned pages to paper edges into `Pictures/Scanned`, or scans and prints directly as a photocopy.
+- **Standalone Linux / Waybar CLI** — Query printer ink & queue (`bin/printer-cli --waybar` / `--json`), print files (`bin/printer-cli print file.pdf`), cancel jobs, or scan on **any Linux desktop** with CUPS.
+
+```bash
+./bin/printer-cli                   # ink levels & active print queue
+./bin/printer-cli --waybar          # Waybar JSON {text, tooltip, class}
+./bin/printer-cli print doc.pdf     # print a PDF/image/text file
+./bin/printer-cli scan              # scan directly to Pictures/Scanned
+```
+
+---
 
 Your printer in the Omarchy bar: ink, one-click scanning, printing, photocopies and the print queue.
 

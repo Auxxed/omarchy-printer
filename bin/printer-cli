@@ -1,0 +1,86 @@
+#!/usr/bin/python3 -I
+"""Standalone Linux CLI & Waybar helper for CUPS printer ink, queue, scanning, and printing.
+
+Usage:
+  printer-cli [--status | --json | --waybar]
+  printer-cli print <file> [--gray] [--copy]
+  printer-cli cancel <job_id>
+  printer-cli scan [args...]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BRIDGE = os.path.join(ROOT, "bridge", "printer.py")
+SCAN = os.path.join(ROOT, "bin", "scan-to-photos")
+
+
+def run_bridge(args: list[str]) -> tuple[int, dict]:
+    res = subprocess.run(
+        ["/usr/bin/python3", "-I", BRIDGE] + args,
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    for line in reversed(res.stdout.splitlines()):
+        line = line.strip()
+        if line:
+            try:
+                return res.returncode, json.loads(line)
+            except ValueError:
+                pass
+    return res.returncode, {"ok": False, "error": res.stderr.strip() or "bridge failed"}
+
+
+def main(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return 0
+    if argv and argv[0] == "scan":
+        if not os.access(SCAN, os.X_OK):
+            print("scan-to-photos helper not found", file=sys.stderr)
+            return 1
+        return subprocess.run([SCAN] + argv[1:], check=False).returncode
+    if argv and argv[0] in ("print", "cancel"):
+        rc, data = run_bridge(argv)
+        print(json.dumps(data, indent=2) if "--json" in argv else (data.get("message") or data.get("error") or json.dumps(data)))
+        return rc
+    rc, data = run_bridge(["status"])
+    if "--json" in argv:
+        print(json.dumps(data, indent=2))
+        return rc
+    if "--waybar" in argv:
+        if not data.get("ok"):
+            print(json.dumps({"text": "PRN --", "tooltip": data.get("error", "Printer offline"), "class": "offline"}))
+            return 0
+        jobs = len(data.get("jobs") or [])
+        inks = data.get("supplies") or data.get("ink") or []
+        ink_str = ", ".join(f"{s.get('name', 'ink')} {s.get('level', '?')}%" for s in inks if isinstance(s, dict))
+        state = data.get("state") or "Ready"
+        out = {
+            "text": f"PRN {jobs}" if jobs else "PRN ok",
+            "tooltip": f"{state}\n{ink_str}".strip(),
+            "class": "busy" if jobs else "idle",
+        }
+        print(json.dumps(out, separators=(",", ":")))
+        return 0
+    if not data.get("ok"):
+        print(f"Printer offline: {data.get('error', 'unreachable')}")
+        return 1
+    print(f"Printer: {data.get('name', 'default')} ({data.get('state', 'unknown')})")
+    for s in data.get("supplies") or data.get("ink") or []:
+        if isinstance(s, dict):
+            print(f"  Ink  {s.get('name', '?')}: {s.get('level', '?')}%")
+    for j in data.get("jobs") or []:
+        if isinstance(j, dict):
+            print(f"  Job #{j.get('id', '?')}: {j.get('name', '?')} ({j.get('state', '?')})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
