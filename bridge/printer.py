@@ -1,33 +1,5 @@
 #!/usr/bin/python3 -I
-"""What the printer is doing, as one line of JSON.
-
-    printer.py status [--queue NAME] [--uri ipp://host:631/path]
-    printer.py cancel JOB_ID [--queue NAME]
-    printer.py print /absolute/file [--gray] [--copy] [--hold] [--queue NAME]
-
-`status` asks three places and never changes anything:
-
-  * CUPS on this computer (over its local socket) for the queue, whether it
-    is paused, and the jobs that are waiting;
-  * the printer itself, over IPP, for its state, ink and loaded paper;
-  * the printer's scanner, over eSCL, for the glass and the feeder.
-
-The printer is found once through the queue's device address (ippfind for a
-dnssd:// one). The answer is printed as "uri" so the caller can hand it back
-with --uri and skip the lookup next time.
-
-Everything is plain HTTP on the local network, on purpose: this is the same
-unencrypted IPP the print queue itself uses, and it only reads.
-
-`cancel` removes one of the user's own jobs through /usr/bin/cancel.
-
-`print` hands one file to /usr/bin/lp: a PDF, picture or text file that is a
-regular file of a sane size. --gray prints without colour ink, --copy prints
-a scan at its real size instead of fitting it to the page, --hold queues the
-job without printing it (used by the tests).
-
-Standard library only. Nothing is written to disk.
-"""
+"""What the printer is doing, as one line of JSON. Standard library only."""
 
 import sys
 
@@ -52,17 +24,20 @@ CUPS_SOCKET = "/run/cups/cups.sock"
 QUEUE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,127}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?$")
 PATH_RE = re.compile(r"^/[A-Za-z0-9_./\-]{0,200}$")
+DEV_RE = re.compile(r"^device for ([^:\s]+):\s*(\S+)")
+DEF_RE = re.compile(r"^system default destination:\s*(\S+)", re.M)
+DNSSD_RE = re.compile(r"^(.+)\._(ipps?)\._tcp\.[A-Za-z0-9.\-]+$")
+ESCL_STATE_RE = re.compile(r"<pwg:State>\s*([A-Za-z]{1,24})\s*<")
+ESCL_ADF_RE = re.compile(r"<scan:AdfState>\s*ScannerAdf([A-Za-z]{1,32})\s*<")
+HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+XDG_PIC_RE = re.compile(r'^XDG_PICTURES_DIR="(.+)"\s*$')
+LP_JOB_RE = re.compile(r"request id is \S+-(\d+)")
 
-MAX_BODY = 512 * 1024
-MAX_TEXT = 256
-MAX_JOBS = 20
-MAX_INKS = 12
+MAX_BODY, MAX_TEXT, MAX_JOBS, MAX_INKS = 512 * 1024, 256, 20, 12
 SCAN_SUFFIXES = (".jpg", ".jpeg", ".png", ".pdf")
 PRINT_SUFFIXES = (".pdf", ".jpg", ".jpeg", ".png", ".gif", ".txt")
 MAX_PRINT_BYTES = 256 * 1024 * 1024
-
-OP_GET_JOBS = 0x000A
-OP_GET_PRINTER_ATTRIBUTES = 0x000B
+OP_GET_JOBS, OP_GET_PRINTER_ATTRIBUTES = 0x000A, 0x000B
 
 PRINTER_ATTRS = [
     "printer-state", "printer-state-reasons", "printer-state-message",
@@ -76,20 +51,25 @@ JOB_ATTRS = [
 ]
 STATES = {3: "idle", 4: "processing", 5: "stopped"}
 JOB_STATES = {3: "pending", 4: "held", 5: "processing", 6: "stopped", 7: "canceled", 8: "aborted", 9: "completed"}
+_U16 = struct.Struct(">H").unpack_from
+_I32 = struct.Struct(">i").unpack_from
+_PACK_ATTR = struct.Struct(">BH").pack
+_PACK_U16 = struct.Struct(">H").pack
 
-
-# ------------------------------------------------------------------ helpers
 
 def text(value, limit=MAX_TEXT):
-    """A bounded, single-line string with control characters dropped."""
-    if isinstance(value, bytes):
-        value = value.decode("utf-8", "replace")
-    value = "" if value is None else str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        value = bytes(value).decode("utf-8", "replace")
+    elif value is None:
+        return ""
+    elif not isinstance(value, str):
+        value = str(value)
+    if value.isprintable():
+        return value[:limit]
     return "".join(ch for ch in value if ch.isprintable())[:limit]
 
 
 def run(argv, timeout=6):
-    """stdout of a fixed, absolute program; "" on any failure."""
     env = {"LC_ALL": "C", "PATH": "/usr/bin", "HOME": os.environ.get("HOME", "/")}
     try:
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -99,53 +79,48 @@ def run(argv, timeout=6):
     return done.stdout[:65536].decode("utf-8", "replace")
 
 
-# ---------------------------------------------------------------------- IPP
-
 def ipp_attr(tag, name, value):
-    name = name.encode()
-    value = value if isinstance(value, bytes) else str(value).encode()
-    return struct.pack(">BH", tag, len(name)) + name + struct.pack(">H", len(value)) + value
+    nb = name.encode()
+    vb = value if isinstance(value, bytes) else str(value).encode()
+    return _PACK_ATTR(tag, len(nb)) + nb + _PACK_U16(len(vb)) + vb
 
 
 def ipp_encode(operation, uri, requested, extra=()):
-    """A minimal IPP 2.0 request: charset, language, target, what to return."""
-    out = struct.pack(">HHI", 0x0200, operation, 1) + b"\x01"
-    out += ipp_attr(0x47, "attributes-charset", "utf-8")
-    out += ipp_attr(0x48, "attributes-natural-language", "en")
-    out += ipp_attr(0x45, "printer-uri", uri)
-    for tag, name, value in extra:
-        out += ipp_attr(tag, name, value)
-    for i, keyword in enumerate(requested):
-        out += ipp_attr(0x44, "requested-attributes" if i == 0 else "", keyword)
-    return out + b"\x03"
+    parts = [struct.pack(">HHI", 0x0200, operation, 1), b"\x01",
+             ipp_attr(0x47, "attributes-charset", "utf-8"),
+             ipp_attr(0x48, "attributes-natural-language", "en"),
+             ipp_attr(0x45, "printer-uri", uri)]
+    parts.extend(ipp_attr(t, n, v) for t, n, v in extra)
+    parts.extend(ipp_attr(0x44, "requested-attributes" if i == 0 else "", kw) for i, kw in enumerate(requested))
+    parts.append(b"\x03")
+    return b"".join(parts)
 
 
 def ipp_value(tag, raw):
     if tag in (0x21, 0x23):
-        return struct.unpack(">i", raw)[0] if len(raw) == 4 else None
+        return _I32(raw)[0] if len(raw) == 4 else None
     if tag == 0x22:
         return raw == b"\x01"
     if tag in (0x35, 0x36):
-        # textWithLanguage / nameWithLanguage: language, then the text.
         if len(raw) < 4:
             return ""
-        lang = struct.unpack(">H", raw[:2])[0]
-        return text(raw[4 + lang:])
+        lang = _U16(raw, 0)[0]
+        if 4 + lang > len(raw):
+            return ""
+        tlen = _U16(raw, 2 + lang)[0]
+        return text(raw[4 + lang:4 + lang + tlen])
     if 0x40 <= tag <= 0x49:
         return text(raw)
     return None
 
 
 def ipp_decode(data):
-    """(status, groups). Each group is (delimiter tag, {name: [values]}).
-
-    Collections are stepped over: nothing asked for here is one.
-    """
-    if len(data) < 9:
+    n = len(data)
+    if n < 9:
         raise ValueError("short IPP reply")
-    status = struct.unpack(">H", data[2:4])[0]
+    status = _U16(data, 2)[0]
     groups, attrs, last, depth, pos = [], None, None, 0, 8
-    while pos < len(data):
+    while pos < n:
         tag = data[pos]
         pos += 1
         if tag == 0x03:
@@ -154,18 +129,20 @@ def ipp_decode(data):
             attrs, last, depth = {}, None, 0
             groups.append((tag, attrs))
             continue
-        if pos + 2 > len(data):
+        if pos + 2 > n:
             raise ValueError("truncated IPP reply")
-        nlen = struct.unpack(">H", data[pos:pos + 2])[0]
-        name = data[pos + 2:pos + 2 + nlen].decode("ascii", "replace")
-        pos += 2 + nlen
-        if pos + 2 > len(data):
+        nlen = _U16(data, pos)[0]
+        pos += 2
+        if pos + nlen + 2 > n or attrs is None:
             raise ValueError("truncated IPP reply")
-        vlen = struct.unpack(">H", data[pos:pos + 2])[0]
-        raw = data[pos + 2:pos + 2 + vlen]
-        pos += 2 + vlen
-        if len(raw) != vlen or attrs is None:
+        name_start = pos
+        pos += nlen
+        vlen = _U16(data, pos)[0]
+        pos += 2
+        if pos + vlen > n:
             raise ValueError("truncated IPP reply")
+        vstart = pos
+        pos += vlen
         if tag == 0x34:
             depth += 1
             continue
@@ -175,15 +152,14 @@ def ipp_decode(data):
         if depth:
             continue
         if nlen:
-            last = attrs.setdefault(name[:64], [])
+            name = data[name_start:name_start + min(nlen, 64)].decode("ascii", "replace")
+            last = attrs.setdefault(name, [])
         if last is not None and len(last) < 64:
-            last.append(ipp_value(tag, raw))
+            last.append(ipp_value(tag, data[vstart:vstart + vlen]))
     return status, groups
 
 
 class UnixConnection(http.client.HTTPConnection):
-    """HTTP over a unix socket, for CUPS on this computer."""
-
     def __init__(self, path, timeout):
         super().__init__("localhost", timeout=timeout)
         self._path = path
@@ -202,7 +178,7 @@ def http_exchange(conn, method, path, body=None, content_type=None):
         conn.request(method, path, body=body, headers=headers)
         reply = conn.getresponse()
         if reply.status != 200:
-            raise OSError("HTTP %d" % reply.status)
+            raise OSError(f"HTTP {reply.status}")
         data = reply.read(MAX_BODY + 1)
         if len(data) > MAX_BODY:
             raise OSError("reply too large")
@@ -214,12 +190,12 @@ def http_exchange(conn, method, path, body=None, content_type=None):
 def ipp_call(conn, path, request):
     status, groups = ipp_decode(http_exchange(conn, "POST", path, request, "application/ipp"))
     if status >= 0x0400:
-        raise OSError("IPP status 0x%04x" % status)
+        raise OSError(f"IPP status 0x{status:04x}")
     return groups
 
 
 def first(attrs, name, default=None):
-    values = attrs.get(name) or []
+    values = attrs.get(name)
     return values[0] if values and values[0] is not None else default
 
 
@@ -230,20 +206,14 @@ def group(groups, tag):
     return {}
 
 
-# --------------------------------------------------------------------- CUPS
-
 def queues():
-    """({queue: device uri}, default queue) from lpstat."""
     found = {}
     for line in run([LPSTAT, "-v"]).splitlines():
-        match = re.match(r"^device for ([^:\s]+):\s*(\S+)", line)
-        if match and QUEUE_RE.match(match.group(1)) and len(found) < 32:
-            found[match.group(1)] = match.group(2)[:512]
-    default = ""
-    match = re.search(r"^system default destination:\s*(\S+)", run([LPSTAT, "-d"]), re.M)
-    if match and match.group(1) in found:
-        default = match.group(1)
-    return found, default
+        m = DEV_RE.match(line)
+        if m and QUEUE_RE.match(m.group(1)) and len(found) < 32:
+            found[m.group(1)] = m.group(2)[:512]
+    m = DEF_RE.search(run([LPSTAT, "-d"]))
+    return found, (m.group(1) if m and m.group(1) in found else "")
 
 
 def user_name():
@@ -255,25 +225,21 @@ def user_name():
 
 
 def cups_printer(queue):
-    uri = "ipp://localhost/printers/" + queue
-    request = ipp_encode(OP_GET_PRINTER_ATTRIBUTES, uri, PRINTER_ATTRS)
-    return group(ipp_call(UnixConnection(CUPS_SOCKET, 3), "/printers/" + queue, request), 0x04)
+    req = ipp_encode(OP_GET_PRINTER_ATTRIBUTES, "ipp://localhost/printers/" + queue, PRINTER_ATTRS)
+    return group(ipp_call(UnixConnection(CUPS_SOCKET, 3), "/printers/" + queue, req), 0x04)
 
 
 def cups_jobs(queue):
-    uri = "ipp://localhost/printers/" + queue
-    # CUPS only shows a job's name to its owner, so say who is asking.
-    extra = [(0x42, "requesting-user-name", user_name()),
-             (0x44, "which-jobs", "not-completed"), (0x21, "limit", struct.pack(">i", MAX_JOBS))]
-    request = ipp_encode(OP_GET_JOBS, uri, JOB_ATTRS, extra)
+    extra = ((0x42, "requesting-user-name", user_name()),
+             (0x44, "which-jobs", "not-completed"), (0x21, "limit", struct.pack(">i", MAX_JOBS)))
+    req = ipp_encode(OP_GET_JOBS, "ipp://localhost/printers/" + queue, JOB_ATTRS, extra)
     jobs = []
-    for tag, attrs in ipp_call(UnixConnection(CUPS_SOCKET, 3), "/printers/" + queue, request):
+    for tag, attrs in ipp_call(UnixConnection(CUPS_SOCKET, 3), "/printers/" + queue, req):
         job_id = first(attrs, "job-id")
         if tag != 0x02 or not isinstance(job_id, int) or job_id <= 0:
             continue
         jobs.append({
-            "id": job_id,
-            "name": text(first(attrs, "job-name", ""), 120),
+            "id": job_id, "name": text(first(attrs, "job-name", ""), 120),
             "state": JOB_STATES.get(first(attrs, "job-state"), "pending"),
             "reasons": [text(r, 64) for r in (attrs.get("job-state-reasons") or [])[:4] if r],
             "user": text(first(attrs, "job-originating-user-name", ""), 64),
@@ -283,10 +249,7 @@ def cups_jobs(queue):
     return jobs[:MAX_JOBS]
 
 
-# ------------------------------------------------------------- the printer
-
 def parse_uri(uri):
-    """(host, port, path) of an ipp/ipps/http address, or None."""
     try:
         parts = urllib.parse.urlsplit(str(uri))
         host, port = parts.hostname or "", 631 if parts.port is None else parts.port
@@ -295,15 +258,11 @@ def parse_uri(uri):
     if parts.scheme not in ("ipp", "ipps", "http", "https"):
         return None
     path = parts.path or "/ipp/print"
-    if not HOST_RE.match(host) or not PATH_RE.match(path) or not 0 < port < 65536:
-        return None
-    return host, port, path
+    return (host, port, path) if HOST_RE.match(host) and PATH_RE.match(path) and 0 < port < 65536 else None
 
 
 def resolve(device_uri):
-    """The printer's own IPP address for a queue's device address, or ""."""
-    direct = parse_uri(device_uri)
-    if direct:
+    if direct := parse_uri(device_uri):
         return "ipp://%s:%d%s" % direct
     try:
         parts = urllib.parse.urlsplit(device_uri)
@@ -311,57 +270,46 @@ def resolve(device_uri):
         return ""
     if parts.scheme != "dnssd":
         return ""
-    # dnssd://Instance%20Name._ipp._tcp.local/
-    match = re.match(r"^(.+)\._(ipps?)\._tcp\.[A-Za-z0-9.\-]+$", urllib.parse.unquote(parts.netloc))
-    if not match or len(match.group(1)) > 63:
+    m = DNSSD_RE.match(urllib.parse.unquote(parts.netloc))
+    if not m or len(m.group(1)) > 63:
         return ""
-    instance = match.group(1)
-    found = run([IPPFIND, "-T", "3", "--name", "^" + re.escape(instance) + "$", "_ipp._tcp", "--print"], 8)
+    found = run([IPPFIND, "-T", "3", "--name", "^" + re.escape(m.group(1)) + "$", "_ipp._tcp", "--print"], 8)
     for line in found.splitlines():
-        target = parse_uri(line.strip())
-        if target:
+        if target := parse_uri(line.strip()):
             return "ipp://%s:%d%s" % target
     return ""
 
 
 def printer_attrs(uri):
     host, port, path = parse_uri(uri)
-    request = ipp_encode(OP_GET_PRINTER_ATTRIBUTES, "ipp://%s:%d%s" % (host, port, path), PRINTER_ATTRS)
-    conn = http.client.HTTPConnection(host, port, timeout=3)
-    return group(ipp_call(conn, path, request), 0x04)
+    req = ipp_encode(OP_GET_PRINTER_ATTRIBUTES, f"ipp://{host}:{port}{path}", PRINTER_ATTRS)
+    return group(ipp_call(http.client.HTTPConnection(host, port, timeout=3), path, req), 0x04)
 
 
 def scanner_status(host):
-    """{"state", "adf"} from eSCL, or None when there is no scanner."""
     try:
-        body = http_exchange(http.client.HTTPConnection(host, 80, timeout=2), "GET", "/eSCL/ScannerStatus")
+        body = http_exchange(http.client.HTTPConnection(host, 80, timeout=2), "GET", "/eSCL/ScannerStatus").decode("utf-8", "replace")
     except (OSError, http.client.HTTPException, ValueError):
         return None
-    body = body.decode("utf-8", "replace")
-    state = re.search(r"<pwg:State>\s*([A-Za-z]{1,24})\s*<", body)
-    if not state:
+    st = ESCL_STATE_RE.search(body)
+    if not st:
         return None
-    adf = re.search(r"<scan:AdfState>\s*ScannerAdf([A-Za-z]{1,32})\s*<", body)
-    return {"state": state.group(1).lower(), "adf": adf.group(1).lower() if adf else ""}
+    adf = ESCL_ADF_RE.search(body)
+    return {"state": st.group(1).lower(), "adf": adf.group(1).lower() if adf else ""}
 
 
 def inks(attrs):
-    names = attrs.get("marker-names") or []
-    levels = attrs.get("marker-levels") or []
-    colors = attrs.get("marker-colors") or []
-    lows = attrs.get("marker-low-levels") or []
+    names = attrs.get("marker-names") or ()
+    levels = attrs.get("marker-levels") or ()
+    colors = attrs.get("marker-colors") or ()
+    lows = attrs.get("marker-low-levels") or ()
     out = []
     for i, name in enumerate(names[:MAX_INKS]):
-        level = levels[i] if i < len(levels) and isinstance(levels[i], int) else -1
-        color = colors[i] if i < len(colors) and isinstance(colors[i], str) else ""
-        low = lows[i] if i < len(lows) and isinstance(lows[i], int) else -1
-        out.append({
-            "name": text(name, 40),
-            # -1 unknown, -2 "some left", -3 "unknown" in IPP; only 0-100 is a level.
-            "level": level if 0 <= level <= 100 else -1,
-            "colors": re.findall(r"#[0-9A-Fa-f]{6}", color)[:6],
-            "low": low if 0 <= low <= 100 else -1,
-        })
+        lv = levels[i] if i < len(levels) and isinstance(levels[i], int) else -1
+        col = colors[i] if i < len(colors) and isinstance(colors[i], str) else ""
+        lo = lows[i] if i < len(lows) and isinstance(lows[i], int) else -1
+        out.append({"name": text(name, 40), "level": lv if 0 <= lv <= 100 else -1,
+                    "colors": HEX_COLOR_RE.findall(col)[:6], "low": lo if 0 <= lo <= 100 else -1})
     return out
 
 
@@ -369,34 +317,29 @@ def reasons(attrs):
     return [text(r, 64) for r in (attrs.get("printer-state-reasons") or [])[:8] if r and r != "none"]
 
 
-# -------------------------------------------------------------- scan folder
-
 def scan_dir():
-    """Pictures/Scanned, where bin/scan-to-photos saves."""
     home = os.environ.get("HOME", "")
     pictures = os.path.join(home, "Pictures")
     try:
         with open(os.path.join(home, ".config", "user-dirs.dirs"), encoding="utf-8", errors="replace") as fh:
             for line in fh.read(8192).splitlines():
-                match = re.match(r'^XDG_PICTURES_DIR="(.+)"\s*$', line)
-                if match:
-                    value = match.group(1).replace("$HOME", home)
-                    if value.startswith("/"):
-                        pictures = value
+                if m := XDG_PIC_RE.match(line):
+                    val = m.group(1).replace("$HOME", home)
+                    if val.startswith("/"):
+                        pictures = val
     except OSError:
         pass
     return os.path.join(pictures, "Scanned")
 
 
 def last_scan(folder):
-    """The newest scan in the folder: {"path", "name", "at"} or None."""
     newest = None
     try:
         with os.scandir(folder) as entries:
             for n, entry in enumerate(entries):
                 if n >= 5000:
                     break
-                if not entry.name.lower().endswith(SCAN_SUFFIXES) or entry.name.startswith("."):
+                if entry.name.startswith(".") or not entry.name.lower().endswith(SCAN_SUFFIXES):
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=False):
@@ -411,28 +354,26 @@ def last_scan(folder):
     if newest is None:
         return None
     name = text(newest[1], 200)
-    if name != newest[1]:
-        return None
-    return {"path": os.path.join(folder, name), "name": name, "at": int(newest[0])}
+    return {"path": os.path.join(folder, name), "name": name, "at": int(newest[0])} if name == newest[1] else None
 
 
-# ----------------------------------------------------------------- commands
+def _pick_queue(queue, found, default):
+    return queue if queue in found else (default or (sorted(found)[0] if found else ""))
+
 
 def status(queue, uri):
     found, default = queues()
-    if queue not in found:
-        queue = default or (sorted(found)[0] if found else "")
+    queue = _pick_queue(queue, found, default)
+    sdir = scan_dir()
     report = {
         "ok": True, "queue": queue, "name": "", "model": "", "uri": "", "online": False,
         "state": "", "reasons": [], "message": "", "accepting": True, "paused": False,
         "inks": [], "media": [], "scanner": None, "jobs": [], "cupsRunning": True,
-        "scanDir": scan_dir(), "lastScan": None,
+        "scanDir": sdir, "lastScan": last_scan(sdir),
     }
-    report["lastScan"] = last_scan(report["scanDir"])
     if not queue:
         report["cupsRunning"] = bool(run([LPSTAT, "-r"]).startswith("scheduler is running"))
         return report
-
     local = {}
     try:
         local = cups_printer(queue)
@@ -458,40 +399,38 @@ def status(queue, uri):
             if not attempt:
                 break
     if remote:
-        report["online"] = True
-        report["state"] = STATES.get(first(remote, "printer-state"), "")
-        report["reasons"] = reasons(remote)
-        report["model"] = text(first(remote, "printer-make-and-model", ""), 80) or report["model"]
-        report["inks"] = inks(remote)
-        report["media"] = [text(m, 64) for m in (remote.get("media-ready") or [])[:6] if m]
-        report["scanner"] = scanner_status(parse_uri(report["uri"])[0])
+        report.update({
+            "online": True, "state": STATES.get(first(remote, "printer-state"), ""),
+            "reasons": reasons(remote),
+            "model": text(first(remote, "printer-make-and-model", ""), 80) or report["model"],
+            "inks": inks(remote),
+            "media": [text(m, 64) for m in (remote.get("media-ready") or [])[:6] if m],
+            "scanner": scanner_status(parse_uri(report["uri"])[0]),
+        })
     else:
-        # The queue remembers the ink from the last job it sent.
         report["inks"] = inks(local)
     return report
 
 
 def cancel(queue, job):
     found, default = queues()
-    if queue not in found:
-        queue = default
+    queue = _pick_queue(queue, found, default)
     if not queue or not 0 < job < 2 ** 31:
         return {"ok": False, "error": "No such job"}
     env = {"LC_ALL": "C", "PATH": "/usr/bin", "HOME": os.environ.get("HOME", "/")}
     try:
-        done = subprocess.run([CANCEL, "%s-%d" % (queue, job)], stdin=subprocess.DEVNULL,
+        done = subprocess.run([CANCEL, f"{queue}-{job}"], stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=8, env=env, check=False)
     except (OSError, subprocess.SubprocessError):
         return {"ok": False, "error": "Could not reach the print service"}
     if done.returncode == 0:
-        return {"ok": True, "message": "Job %d cancelled" % job}
+        return {"ok": True, "message": f"Job {job} cancelled"}
     return {"ok": False, "error": text(done.stderr.decode("utf-8", "replace").strip(), 160) or "Could not cancel the job"}
 
 
 def print_file(queue, path, gray, copy, hold):
     found, default = queues()
-    if queue not in found:
-        queue = default or (sorted(found)[0] if found else "")
+    queue = _pick_queue(queue, found, default)
     if not queue:
         return {"ok": False, "error": "No printer is set up"}
     if not path.startswith("/") or "\x00" in path or len(path) > 1024:
@@ -523,11 +462,11 @@ def print_file(queue, path, gray, copy, hold):
                               stderr=subprocess.PIPE, timeout=30, env=env, check=False)
     except (OSError, subprocess.SubprocessError):
         return {"ok": False, "error": "Could not reach the print service"}
-    match = re.search(r"request id is \S+-(\d+)", done.stdout.decode("utf-8", "replace"))
-    if done.returncode != 0 or not match:
+    m = LP_JOB_RE.search(done.stdout.decode("utf-8", "replace"))
+    if done.returncode != 0 or not m:
         return {"ok": False, "error": text(done.stderr.decode("utf-8", "replace").strip(), 160) or "The printer did not take the file"}
-    return {"ok": True, "job": int(match.group(1)), "name": text(name, 120),
-            "message": "Sent to the printer: %s" % text(name, 120)}
+    clean_name = text(name, 120)
+    return {"ok": True, "job": int(m.group(1)), "name": clean_name, "message": f"Sent to the printer: {clean_name}"}
 
 
 def main(argv):
