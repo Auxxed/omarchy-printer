@@ -1,22 +1,99 @@
-# Printer (for Linux & Omarchy)
+# Printer
 
-**CUPS printer ink levels, one-click scanning, photocopies, and print queue control — as an Omarchy bar widget or standalone Linux CLI / Waybar helper.**
+Your printer on the Omarchy bar: ink, scanning, printing, photocopies, and the queue. The same checkout also runs as a CLI, which is how you put it on Waybar.
 
-### Key Use Cases
-- **At-a-Glance Ink & Error Alerts** — Monitor cartridge percentages (including tri-color bars) and get desktop notifications once when ink runs low or paper jams.
-- **One-Click Scan & Photocopy** — Auto-detects document feeder vs. flatbed glass, trims scanned pages to paper edges into `Pictures/Scanned`, or scans and prints directly as a photocopy.
-- **Standalone Linux / Waybar CLI** — Query printer ink & queue (`bin/printer-cli --waybar` / `--json`), print files (`bin/printer-cli print file.pdf`), cancel jobs, or scan on **any Linux desktop** with CUPS.
+## Install
+
+You need a printer that already prints through CUPS. `lpstat -d` should name it. Add the printer in CUPS first; the widget only talks to a queue that is already there.
+
+### Omarchy
+
+Omarchy draws its own bar on the Hyprland desktop, through `omarchy-shell`. Add this repo as a shell plugin and it lands in `~/.config/omarchy/plugins/auxxed.printer`.
 
 ```bash
-./bin/printer-cli                   # ink levels & active print queue
-./bin/printer-cli --waybar          # Waybar JSON {text, tooltip, class}
-./bin/printer-cli print doc.pdf     # print a PDF/image/text file
-./bin/printer-cli scan              # scan directly to Pictures/Scanned
+omarchy plugin add https://github.com/Auxxed/omarchy-printer.git --enable --section right
 ```
 
----
+That clones the repo, asks you to confirm, and turns the widget on at the right end of the bar (the place the manifest asks for). The confirm step is there on purpose: a plugin runs inside `omarchy-shell`, with the same files and processes your user can reach. Read the code first if you would rather enable it yourself:
 
-Your printer in the Omarchy bar: ink, one-click scanning, printing, photocopies and the print queue.
+```bash
+omarchy plugin add https://github.com/Auxxed/omarchy-printer.git
+omarchy plugin enable auxxed.printer --section right
+```
+
+`--section` is one of `left`, `centerBegin`, `center`, `centerEnd`, `tray`, or `right`. You can also add it from Setup, then Plugins, then Add Plugin, and enable it there.
+
+Later:
+
+```bash
+omarchy plugin update auxxed.printer   # shows the diff, asks, then fast-forwards
+omarchy plugin remove auxxed.printer
+```
+
+`lowInk` and `queue` live on the widget's entry in `~/.config/omarchy/shell.json`, inside `bar.layout` for the section you picked:
+
+```json
+"right": [
+  { "id": "auxxed.printer", "lowInk": 15, "queue": "" }
+]
+```
+
+An empty `queue` follows the default printer. After a hand edit, reload with `omarchy-shell shell reloadConfig`. `alerts` and `gray` are the switches in the panel.
+
+### Waybar
+
+Waybar reads the CLI. The panel is QML loaded by `omarchy-shell`.
+
+```bash
+git clone https://github.com/Auxxed/omarchy-printer.git ~/omarchy-printer
+```
+
+`bin/printer-cli` is already executable. In `~/.config/waybar/config.jsonc` (or `config`, if that is the file you have), add the module, and add `custom/printer` to the `modules-left`, `modules-center`, or `modules-right` array you already have:
+
+```jsonc
+"modules-right": ["custom/printer"],
+
+"custom/printer": {
+  "exec": "/home/someone/omarchy-printer/bin/printer-cli --waybar",
+  "return-type": "json",
+  "interval": 45,
+  "tooltip": true
+}
+```
+
+Put the full path in `exec`. Waybar runs that command directly, so a `~` stays a tilde. `interval` is seconds. 45 matches the widget's idle poll; use a shorter one if you want the job count to move while something is printing. The text is `PRN ok` when the queue is empty, `PRN 2` when two jobs are waiting, and `PRN --` when the printer cannot be reached. The tooltip is the state and the cartridges. The `class` field is `idle`, `busy`, or `offline`, which Waybar turns into a style name:
+
+```css
+#custom-printer.busy { }
+#custom-printer.offline { }
+```
+
+Reload Waybar with `pkill -SIGUSR2 waybar`. Try the CLI on its own first:
+
+```bash
+~/omarchy-printer/bin/printer-cli                 # ink levels and the queue
+~/omarchy-printer/bin/printer-cli --json
+~/omarchy-printer/bin/printer-cli --waybar        # the JSON Waybar reads
+~/omarchy-printer/bin/printer-cli print doc.pdf
+~/omarchy-printer/bin/printer-cli scan
+~/omarchy-printer/bin/printer-cli cancel 12
+```
+
+### Packages
+
+Omarchy is Arch. These are the programs the scripts call by path:
+
+```bash
+sudo pacman -S --needed cups python imagemagick curl sane-airscan
+```
+
+- `cups` provides `/usr/bin/lp`, `/usr/bin/lpstat`, `/usr/bin/cancel`, and `/usr/bin/ippfind`.
+- `python` provides `/usr/bin/python3`. The bridge is standard-library Python.
+- Scanning wants `sane-airscan` (`scanimage`), `imagemagick` (`magick`), and `curl`, plus a scanner that speaks eSCL (AirScan). The scan script is set up for one scanner, a Canon TR4700. `SCAN_DEVICE`, `SCAN_HOST`, and `SCAN_DPI` override the device, its network name, and the resolution. With another scanner the widget still shows ink, prints, and manages the queue.
+
+Ink levels and the loaded paper need a printer that answers IPP on the network. Most driverless printers (IPP Everywhere / AirPrint) do. A USB-only printer still gets the queue, printing, and cancelling.
+
+## What you get
 
 - **Bar:** a printer glyph. It lights up while something prints or scans, shows how many jobs are waiting (`2`), turns into a warning sign when ink is low and goes urgent when the printer needs you (paper jam, out of paper, a cover open). It is dim while the printer is off. The tooltip says it in words: `Ready`, `Canon TR4700 · Letter paper loaded`, `Color 100% · Black 90%`. Middle click scans.
 - **Ink:** one bar per cartridge with its percentage. A tri-colour cartridge is drawn in its three colours.
@@ -69,7 +146,7 @@ bin/scan-to-photos glass alien-card
 | `lowInk` | `15` | The percentage at which a cartridge counts as low (1 to 50). |
 | `queue` | `""` | The CUPS queue to show. Empty follows the default printer. |
 
-`lowInk` and `queue` are set in `shell.json`.
+`lowInk` and `queue` are set in `shell.json`. See Install for where that entry sits.
 
 ## How it works
 
