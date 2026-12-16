@@ -428,7 +428,7 @@ def cancel(queue, job):
     return {"ok": False, "error": text(done.stderr.decode("utf-8", "replace").strip(), 160) or "Could not cancel the job"}
 
 
-def print_file(queue, path, gray, copy, hold):
+def print_file(queue, path, gray, copy, hold, duplex=False):
     found, default = queues()
     queue = _pick_queue(queue, found, default)
     if not queue:
@@ -451,6 +451,8 @@ def print_file(queue, path, gray, copy, hold):
     argv = [LP, "-d", queue, "-t", text(name, 120) or "Untitled"]
     if gray:
         argv += ["-o", "print-color-mode=monochrome"]
+    if duplex:
+        argv += ["-o", "sides=two-sided-long-edge"]
     if copy:
         argv += ["-o", "print-scaling=none"]
     if hold:
@@ -479,7 +481,7 @@ def main(argv):
             queue = args.pop(0)
         elif word == "--uri" and args:
             uri = args.pop(0)
-        elif command == "print" and word in ("--gray", "--copy", "--hold"):
+        elif command == "print" and word in ("--gray", "--duplex", "--copy", "--hold"):
             flags.add(word)
         else:
             rest.append(word)
@@ -490,9 +492,9 @@ def main(argv):
     elif command == "cancel" and len(rest) == 1 and rest[0].isdigit() and len(rest[0]) < 11:
         result = cancel(queue, int(rest[0]))
     elif command == "print" and len(rest) == 1:
-        result = print_file(queue, rest[0], "--gray" in flags, "--copy" in flags, "--hold" in flags)
+        result = print_file(queue, rest[0], "--gray" in flags, "--copy" in flags, "--hold" in flags, "--duplex" in flags)
     else:
-        result = {"ok": False, "error": "usage: printer.py status | cancel JOB_ID | print FILE [--gray] [--copy]"}
+        result = {"ok": False, "error": "usage: printer.py status | cancel JOB_ID | print FILE [--gray] [--duplex] [--copy]"}
     sys.stdout.write(json.dumps(result, separators=(",", ":")) + "\n")
     return 0 if result.get("ok") else 1
 

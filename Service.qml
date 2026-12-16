@@ -20,6 +20,7 @@ Item {
   property int lowInk: P.LOW_INK
   property string queue: ""
   property bool gray: false
+  property bool duplex: false
 
   function localPath(relative) {
     var url = String(Qt.resolvedUrl(relative))
@@ -262,6 +263,7 @@ Item {
     printBuf = ""
     var args = ["print", job.path]
     if (gray) args.push("--gray")
+    if (duplex) args.push("--duplex")
     if (job.copy) args.push("--copy")
     printProc.command = bridge(args)
     printProc.running = true

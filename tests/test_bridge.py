@@ -722,11 +722,11 @@ class Print(unittest.TestCase):
             fh.write(data)
         return path
 
-    def send(self, path, result=None, gray=False, copy=False, hold=False, devices=None, default=QUEUE, queue=""):
+    def send(self, path, result=None, gray=False, copy=False, hold=False, duplex=False, devices=None, default=QUEUE, queue=""):
         run = recorder(Done(0, b"request id is %s-77 (1 file(s))\n" % QUEUE.encode()) if result is None else result)
         devices = {QUEUE: "ipp://x/ipp/print"} if devices is None else devices
         with mock.patch.object(B, "run", lpstat(devices, default)), mock.patch.object(B.subprocess, "run", run):
-            return B.print_file(queue, path, gray, copy, hold), run.calls
+            return B.print_file(queue, path, gray, copy, hold, duplex), run.calls
 
     def test_hands_the_file_to_lp(self):
         path = self.file("tax form.pdf")
@@ -743,10 +743,12 @@ class Print(unittest.TestCase):
         path = self.file("scan.jpg")
         argv = self.send(path, gray=True)[1][0][0]
         self.assertEqual(argv[5:-2], ["-o", "print-color-mode=monochrome"])
+        argv = self.send(path, duplex=True)[1][0][0]
+        self.assertEqual(argv[5:-2], ["-o", "sides=two-sided-long-edge"])
         argv = self.send(path, copy=True)[1][0][0]
         self.assertEqual(argv[5:-2], ["-o", "print-scaling=none"])
-        argv = self.send(path, gray=True, copy=True, hold=True)[1][0][0]
-        self.assertEqual(argv[5:-2], ["-o", "print-color-mode=monochrome", "-o", "print-scaling=none", "-H", "hold"])
+        argv = self.send(path, gray=True, duplex=True, copy=True, hold=True)[1][0][0]
+        self.assertEqual(argv[5:-2], ["-o", "print-color-mode=monochrome", "-o", "sides=two-sided-long-edge", "-o", "print-scaling=none", "-H", "hold"])
         # The file is always last, after "--", so its name is never read as an option.
         self.assertEqual(argv[-2:], ["--", path])
 
@@ -863,17 +865,19 @@ class Main(unittest.TestCase):
         seen = []
         print_file = lambda *args: seen.append(args) or {"ok": True, "job": 1}  # noqa: E731
         self.assertEqual(self.run_main("print", "/a/b.pdf", print_file=print_file)[0], 0)
-        self.run_main("print", "--gray", "/a/b.pdf", "--copy", "--queue", "Office", print_file=print_file)
+        self.run_main("print", "--gray", "--duplex", "/a/b.pdf", "--copy", "--queue", "Office", print_file=print_file)
         self.run_main("print", "/a/b.pdf", "--hold", print_file=print_file)
-        self.assertEqual(seen, [("", "/a/b.pdf", False, False, False), ("Office", "/a/b.pdf", True, True, False),
-                                ("", "/a/b.pdf", False, False, True)])
-        for bad in (["print"], ["print", "/a.pdf", "/b.pdf"], ["print", "--gray"]):
+        self.assertEqual(seen, [("", "/a/b.pdf", False, False, False, False), ("Office", "/a/b.pdf", True, True, False, True),
+                                ("", "/a/b.pdf", False, False, True, False)])
+        for bad in (["print"], ["print", "/a.pdf", "/b.pdf"], ["print", "--gray"], ["print", "--duplex"]):
             self.assertEqual(self.run_main(*bad, print_file=print_file)[0], 1)
         self.assertEqual(len(seen), 3)
 
     def test_the_print_flags_belong_to_print_only(self):
         self.assertEqual(self.run_main("status", "--hold", status=lambda q, u: {"ok": True})[0], 1)
+        self.assertEqual(self.run_main("status", "--duplex", status=lambda q, u: {"ok": True})[0], 1)
         self.assertEqual(self.run_main("cancel", "4", "--gray", cancel=lambda q, j: {"ok": True})[0], 1)
+        self.assertEqual(self.run_main("cancel", "4", "--duplex", cancel=lambda q, j: {"ok": True})[0], 1)
 
     def test_anything_else_is_a_usage_error(self):
         for args in ([], ["help"], ["status", "extra"], ["delete", "1"], ["--queue", "x"]):

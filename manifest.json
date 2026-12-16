@@ -16,7 +16,7 @@
   },
   "barWidget": {
     "displayName": "Printer",
-    "description": "Ink, one-click scanning, printing and the print queue for the default printer. Left click opens the panel, middle click scans. It reads the printer over plain IPP and eSCL on the local network, the same way the print queue does; nothing leaves the network. Settings: alerts and colour or black and white (in the panel); lowInk and queue in shell.json.",
+    "description": "Ink, one-click scanning, printing and the print queue for the default printer. Left click opens the panel, middle click scans. It reads the printer over plain IPP and eSCL on the local network, the same way the print queue does; nothing leaves the network. Settings: alerts, colour or black and white, and double-sided (in the panel); lowInk and queue in shell.json.",
     "category": "System",
     "aliases": [
       "printer",
@@ -33,6 +33,7 @@
     "defaults": {
       "alerts": true,
       "gray": false,
+      "duplex": false,
       "lowInk": 15,
       "queue": ""
     },
@@ -48,6 +49,12 @@
         "type": "boolean",
         "label": "Black and white",
         "description": "Print without the colour ink"
+      },
+      {
+        "key": "duplex",
+        "type": "boolean",
+        "label": "Double-sided",
+        "description": "Print on both sides of the paper"
       },
       {
         "key": "lowInk",

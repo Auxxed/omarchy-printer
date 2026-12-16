@@ -38,7 +38,7 @@ omarchy plugin remove auxxed.printer
 ]
 ```
 
-An empty `queue` follows the default printer. After a hand edit, reload with `omarchy-shell shell reloadConfig`. `alerts` and `gray` are the switches in the panel.
+An empty `queue` follows the default printer. After a hand edit, reload with `omarchy-shell shell reloadConfig`. `alerts`, `gray`, and `duplex` are the switches in the panel.
 
 ### Waybar
 
@@ -98,7 +98,7 @@ Ink levels and the loaded paper need a printer that answers IPP on the network. 
 - **Bar:** a printer glyph. It lights up while something prints or scans, shows how many jobs are waiting (`2`), turns into a warning sign when ink is low and goes urgent when the printer needs you (paper jam, out of paper, a cover open). It is dim while the printer is off. The tooltip says it in words: `Ready`, `Canon TR4700 · Letter paper loaded`, `Color 100% · Black 90%`. Middle click scans.
 - **Ink:** one bar per cartridge with its percentage. A tri-colour cartridge is drawn in its three colours.
 - **Scan:** three buttons. **Scan** takes the feeder when it holds paper and the glass otherwise; **Glass** and **Feeder** force one. Every page is trimmed to the edges of the paper and saved as a JPEG in `Pictures/Scanned`. The newest scan is shown with a thumbnail and buttons to print it, open it or open the folder.
-- **Print:** **Print a file…** opens the desktop file chooser (PDF, JPEG, PNG, GIF, text) and sends what you pick to the printer. **Copy** scans what is on the scanner and prints it at its real size, like a photocopier; the scan is kept in `Pictures/Scanned` too. **Colour / B&W** applies to both.
+- **Print:** **Print a file…** opens the desktop file chooser (PDF, JPEG, PNG, GIF, text) and sends what you pick to the printer. **Copy** scans what is on the scanner and prints it at its real size, like a photocopier; the scan is kept in `Pictures/Scanned` too. **Colour / B&W** and **1-sided / 2-sided** apply to both.
 - **Queue:** everything waiting to print, with its state (`Waiting`, `Held`, `Printing · page 3`) and a cancel button on each job.
 - **Alerts** (on by default): a notification when ink drops to the low mark, when it runs out, and when the printer stops for paper, a jam or an open cover. Each thing is announced once, and again only after it went away and came back. Nothing is announced for what was already wrong when the shell started.
 
@@ -143,6 +143,7 @@ bin/scan-to-photos glass alien-card
 | --- | --- | --- |
 | `alerts` | `true` | The notifications above. Also the switch in the panel. |
 | `gray` | `false` | Print in black and white. Also the Colour / B&W buttons in the panel. |
+| `duplex` | `false` | Print on both sides of the paper (long-edge flip). Also the 1-sided / 2-sided buttons in the panel. |
 | `lowInk` | `15` | The percentage at which a cartridge counts as low (1 to 50). |
 | `queue` | `""` | The CUPS queue to show. Empty follows the default printer. |
 
@@ -170,7 +171,7 @@ Scanning is `bin/scan-to-photos` (`scanimage` at 300 dpi, then ImageMagick finds
 - **Cropping needs flat paper.** Something thick that props the lid open, or something see-through, is saved whole or cropped loosely.
 - **Ink levels are the printer's own estimate.** Many inkjets report in coarse steps (100, 90, 80…).
 - **Copy prints at the scan's real size**, so it matches the original; a scan of something larger than the paper is cut off at the edges, as on a photocopier.
-- **Print a file… prints with the queue's own defaults** (paper size, quality, one copy). For page ranges or duplex, use the application's print dialog.
+- **Print a file… prints with the queue's own defaults** (paper size, quality, one copy). For page ranges, short-edge flip, or multiple copies, use the application's print dialog.
 
 ## Privacy and safety
 

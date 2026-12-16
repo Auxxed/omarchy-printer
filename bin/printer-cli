@@ -3,7 +3,7 @@
 
 Usage:
   printer-cli [--status | --json | --waybar]
-  printer-cli print <file> [--gray] [--copy]
+  printer-cli print <file> [--gray] [--duplex] [--copy]
   printer-cli cancel <job_id>
   printer-cli scan [args...]
 """

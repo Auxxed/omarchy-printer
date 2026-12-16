@@ -42,6 +42,7 @@ Panel {
   readonly property int lowInk: Math.round(Math.max(1, Math.min(50, Number(setting("lowInk", 15)) || 15)))
   readonly property string queue: String(setting("queue", "") || "")
   readonly property bool gray: setting("gray", false) === true
+  readonly property bool duplex: setting("duplex", false) === true
 
   function persist(values) {
     var entry = { id: moduleName }
@@ -60,6 +61,7 @@ Panel {
     service.lowInk = lowInk
     service.queue = queue
     service.gray = gray
+    service.duplex = duplex
   }
 
   onLeaderChanged: pushSettings()
@@ -67,6 +69,7 @@ Panel {
   onLowInkChanged: pushSettings()
   onQueueChanged: pushSettings()
   onGrayChanged: pushSettings()
+  onDuplexChanged: pushSettings()
 
   // ----------------------------------------------------------------- state
 
@@ -510,36 +513,34 @@ Panel {
               fontFamily: root.fontFamily
             }
 
+            Row {
+              id: printButtons
+              spacing: Style.space(6)
+
+              PrintButton {
+                text: "Print a file" + P.ELLIPSIS
+                iconText: P.GLYPH.printer
+                tooltipText: "Pick a PDF, picture or text file and print it (P)"
+                usable: root.canPrint
+                onClicked: root.printFile()
+              }
+              PrintButton {
+                text: "Copy"
+                iconText: P.GLYPH.copy
+                tooltipText: "Scan what is on the scanner and print it (C)"
+                usable: root.canCopy
+                active: root.scanning && !!root.service && root.service.copyAfterScan
+                onClicked: root.copy()
+              }
+            }
+
             Item {
               width: parent.width
-              implicitHeight: Math.max(printButtons.implicitHeight, inkPicker.implicitHeight) + Style.space(4)
-
-              Row {
-                id: printButtons
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(6)
-
-                PrintButton {
-                  text: "Print a file" + P.ELLIPSIS
-                  iconText: P.GLYPH.printer
-                  tooltipText: "Pick a PDF, picture or text file and print it (P)"
-                  usable: root.canPrint
-                  onClicked: root.printFile()
-                }
-                PrintButton {
-                  text: "Copy"
-                  iconText: P.GLYPH.copy
-                  tooltipText: "Scan what is on the scanner and print it (C)"
-                  usable: root.canCopy
-                  active: root.scanning && !!root.service && root.service.copyAfterScan
-                  onClicked: root.copy()
-                }
-              }
+              implicitHeight: Math.max(inkPicker.implicitHeight, sidesPicker.implicitHeight) + Style.space(4)
 
               ButtonGroup {
                 id: inkPicker
-                anchors.right: parent.right
+                anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
                 options: [
                   { value: "color", label: "Colour", tooltip: "Print in colour" },
@@ -551,6 +552,22 @@ Panel {
                 fontSize: Style.font.caption
                 focusable: false
                 onChanged: function(value) { root.persist({ gray: value === "gray" }) }
+              }
+
+              ButtonGroup {
+                id: sidesPicker
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                options: [
+                  { value: "one", label: "1-sided", tooltip: "Print on one side of the paper" },
+                  { value: "two", label: "2-sided", tooltip: "Print on both sides of the paper" }
+                ]
+                value: root.duplex ? "two" : "one"
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                focusable: false
+                onChanged: function(value) { root.persist({ duplex: value === "two" }) }
               }
             }
 
