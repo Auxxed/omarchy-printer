@@ -19,7 +19,7 @@ def load_mod(name, src):
 
 
 def main():
-    old_m = load_mod("pr_old", subprocess.check_output(["git", "show", "main:bridge/printer.py"], cwd=ROOT, text=True))
+    old_m = load_mod("pr_old", subprocess.check_output(["git", "show", "6af6777e0a61:bridge/printer.py"], cwd=ROOT, text=True))
     new_m = load_mod("pr_new", (ROOT / "bridge" / "printer.py").read_text())
 
     # Build a realistic IPP response with 20 jobs + printer attributes
