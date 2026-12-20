@@ -123,8 +123,17 @@ class Qml(unittest.TestCase):
 
     def test_every_process_but_the_file_chooser_has_a_deadline(self):
         service = (ROOT / "Service.qml").read_text()
-        for name in ("statusProc", "scanProc", "printProc", "cancelProc"):
+        for name in ("statusProc", "printProc", "cancelProc"):
             self.assertRegex(service, r"running: %s\.running\s+onTriggered: %s\.signal\(15\)" % (name, name), name)
+        # scanProc runs in a timeout-managed process group and escalates SIGTERM to SIGKILL.
+        self.assertRegex(
+            service,
+            r"id: scanDeadline\s+interval: \d+\s+running: scanProc\.running\s+onTriggered:\s*\{\s*scanProc\.signal\(15\)\s+scanKillDeadline\.restart\(\)\s*\}",
+        )
+        self.assertRegex(
+            service,
+            r"id: scanKillDeadline\s+interval: \d+\s+onTriggered: if \(scanProc\.running\) scanProc\.signal\(9\)",
+        )
 
     def test_notifications_only_carry_cleaned_text(self):
         service = (ROOT / "Service.qml").read_text()
@@ -187,7 +196,10 @@ class Ipc(unittest.TestCase):
         self.assertIn("P.validSource(", function_body(self.body, "scan"))
         scan = function_body(self.service, "scan")
         self.assertIn("var s = P.validSource(source)", scan)
-        self.assertIn('scanProc.command = ["/usr/bin/bash", root.scanPath, s]', scan)
+        self.assertIn(
+            'scanProc.command = ["/usr/bin/timeout", "--kill-after=5", "600", "/usr/bin/bash", root.scanPath, s]',
+            scan,
+        )
 
     def test_print_only_takes_a_clean_absolute_path(self):
         body = function_body(self.service, "printFile")
@@ -292,22 +304,42 @@ class ScanScript(unittest.TestCase):
     def test_shape(self):
         self.assertTrue(self.text.startswith("#!/usr/bin/bash\n"))
         self.assertIn("\nset -u\n", self.text)
+        self.assertIn("\numask 077\n", self.text)
         self.assertTrue(os.access(SCAN, os.X_OK))
         for bad in ("eval ", "sudo", "pkexec", "curl -k", "--insecure", "| sh", "| bash", "wget"):
             self.assertNotIn(bad, self.text, bad)
 
-    def test_the_file_name_is_cleaned(self):
+    def test_the_file_name_is_cleaned_and_allocated_atomically(self):
         self.assertIn("tr -c 'A-Za-z0-9._-' '-'", self.text)
-        self.assertIn("s/^-*//", self.text)
-        # Never overwrites a scan that is already there.
-        self.assertIn('while [ -e "$OUT/$base.jpg" ]', self.text)
+        self.assertIn("s/^[.-]*//", self.text)
+        # Destination selection uses atomic O_CREAT|O_EXCL|O_NOFOLLOW with 0600, never an existence check.
+        self.assertNotIn('[ -e "$OUT/', self.text)
+        self.assertIn("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW", self.text)
+        self.assertIn("0o600", self.text)
+        self.assertIn("os.fchmod(dir_fd, 0o700)", self.text)
+
+    def test_resource_limits_and_child_cleanup(self):
+        self.assertIn("--batch-count=", self.text)
+        self.assertIn("ulimit -f", self.text)
+        self.assertIn("timeout --kill-after=5", self.text)
+        for flag in ("-limit memory", "-limit map", "-limit disk", "-limit area", "-limit width", "-limit height", "-limit list-length", "-limit time"):
+            self.assertIn(flag, self.text, flag)
+        self.assertIn("trap 'on_signal TERM' TERM", self.text)
+        self.assertIn('kill -TERM -- "-$pid"', self.text)
+        self.assertIn('kill -KILL -- "-$pid"', self.text)
 
     def test_the_only_network_call_is_the_scanner_status(self):
-        self.assertEqual(re.findall(r"curl [^\n]*", self.text), ['curl -s -m 8 "http://$HOST/eSCL/ScannerStatus" 2>/dev/null)'])
+        calls = re.findall(r"curl [^\n]*(?:\n\s+[^\n]*)*\"http://\$HOST/eSCL/ScannerStatus\"", self.text)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--proto =http", calls[0])
+        self.assertIn("--max-redirs 0", calls[0])
+        self.assertIn("--max-filesize", calls[0])
+        self.assertEqual(len(re.findall(r"\bcurl\b", self.text)), 1)
 
     def test_temporary_files_are_removed(self):
         self.assertIn("tmp=$(mktemp -d) || exit 1", self.text)
-        self.assertIn("""trap 'rm -rf "$tmp"' EXIT""", self.text)
+        self.assertIn("trap cleanup EXIT", self.text)
+        self.assertIn('rm -rf "$tmp"', self.text)
 
 
 class Files(unittest.TestCase):

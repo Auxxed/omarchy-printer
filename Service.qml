@@ -133,7 +133,7 @@ Item {
     scanBuf = ""
     scanMessage = ""
     scanFailed = false
-    scanProc.command = ["/usr/bin/bash", root.scanPath, s]
+    scanProc.command = ["/usr/bin/timeout", "--kill-after=5", "600", "/usr/bin/bash", root.scanPath, s]
     scanProc.running = true
     return true
   }
@@ -148,6 +148,7 @@ Item {
     }
     onExited: function(exitCode) {
       if (!root) return
+      scanKillDeadline.stop()
       var result = P.scanResult(root.scanBuf, exitCode, root.status.scanDir)
       root.scanBuf = ""
       root.scanning = false
@@ -166,12 +167,23 @@ Item {
   }
 
   // A feeder full of pages at 300 dpi takes minutes; a stuck scan does not
-  // hold the button forever.
+  // hold the button forever. scanProc runs under /usr/bin/timeout in its own
+  // process group so SIGTERM stops bash, scanimage and magick together, with
+  // SIGKILL escalation if anything hangs.
   Timer {
     id: scanDeadline
     interval: 600000
     running: scanProc.running
-    onTriggered: scanProc.signal(15)
+    onTriggered: {
+      scanProc.signal(15)
+      scanKillDeadline.restart()
+    }
+  }
+
+  Timer {
+    id: scanKillDeadline
+    interval: 10000
+    onTriggered: if (scanProc.running) scanProc.signal(9)
   }
 
   Timer {
@@ -390,6 +402,7 @@ Item {
     pollTimer.stop()
     statusDeadline.stop()
     scanDeadline.stop()
+    scanKillDeadline.stop()
     scanMessageTimer.stop()
     printDeadline.stop()
     cancelDeadline.stop()

@@ -3,22 +3,124 @@
 #
 #   scan-to-photos            feeder if it has paper in it, otherwise the glass
 #   scan-to-photos glass      force the glass
-#   scan-to-photos feeder     force the top feeder (every page in it)
+#   scan-to-photos feeder     force the top feeder (up to SCAN_MAX_PAGES pages)
 #   scan-to-photos glass alien-card   same, saved as alien-card.jpg instead of a date and time
 #
-# Each page is trimmed to the edges of the paper and saved as a JPEG named by date and time.
-# Overrides: SCAN_DPI (default 300), SCAN_DEVICE, SCAN_HOST.
+# Each page is trimmed to the edges of the paper and saved as a private (0600)
+# JPEG named by date and time.
+# Overrides: SCAN_DPI (default 300), SCAN_DEVICE, SCAN_HOST, SCAN_MAX_PAGES (default 50).
 set -u
+umask 077
+
+clamp_int() { # value, default, min, max
+  local val="$1" def="$2" min="$3" max="$4"
+  if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$def"
+    return 0
+  fi
+  val=$(( 10#$val ))
+  (( val < min )) && val=$min
+  (( val > max )) && val=$max
+  printf '%s\n' "$val"
+}
 
 DEV="${SCAN_DEVICE:-airscan:e0:Canon TR4700 series}"
 HOST="${SCAN_HOST:-cED58D900000.local}"
-DPI="${SCAN_DPI:-300}"
-OUT="$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")/Scanned"
+DPI=$(clamp_int "${SCAN_DPI:-300}" 300 75 1200)
+MAX_PAGES=$(clamp_int "${SCAN_MAX_PAGES:-50}" 50 1 100)
+MAX_STATUS_BYTES=$(clamp_int "${SCAN_MAX_STATUS_BYTES:-65536}" 65536 256 262144)
+MAX_PAGE_BYTES=$(clamp_int "${SCAN_MAX_PAGE_BYTES:-67108864}" 67108864 1024 134217728)
+MAX_TOTAL_BYTES=$(clamp_int "${SCAN_MAX_TOTAL_BYTES:-536870912}" 536870912 1024 1073741824)
+MAX_LOG_BYTES=65536
+STATUS_TIMEOUT=$(clamp_int "${SCAN_STATUS_TIMEOUT:-8}" 8 1 30)
+SCAN_TIMEOUT=$(clamp_int "${SCAN_TIMEOUT:-300}" 300 1 540)
+CROP_TIMEOUT=$(clamp_int "${SCAN_CROP_TIMEOUT:-60}" 60 1 180)
+IM_MAX_DIM=$(clamp_int "${SCAN_IM_MAX_DIM:-16384}" 16384 16 16384)
+IM_MEMORY_MIB=$(clamp_int "${SCAN_IM_MEMORY_MIB:-256}" 256 1 256)
+IM_MAP_MIB=$(clamp_int "${SCAN_IM_MAP_MIB:-512}" 512 1 512)
+IM_DISK_MIB=$(clamp_int "${SCAN_IM_DISK_MIB:-512}" 512 1 512)
+IM_AREA_MP=$(clamp_int "${SCAN_IM_AREA_MP:-128}" 128 1 128)
+IM_LIST_LENGTH=8
+
+pics_dir=$(xdg-user-dir PICTURES 2>/dev/null || true)
+[ -n "$pics_dir" ] || pics_dir="$HOME/Pictures"
+OUT="$pics_dir/Scanned"
 LID='rgb(226,231,225)'   # colour of the inside of the lid, as this scanner sees it
+
+tmp=$(mktemp -d) || exit 1
+chmod 0700 "$tmp" || { rm -rf "$tmp"; exit 1; }
+export MAGICK_TEMPORARY_PATH="$tmp"
+
+active_child=0
+
+kill_child() {
+  local pid="$active_child"
+  active_child=0
+  [ "$pid" -gt 0 ] 2>/dev/null || return 0
+  # Each child is started under timeout (its own process group -pid); stop the whole group.
+  kill -TERM -- "-$pid" "$pid" 2>/dev/null || true
+  local i=0
+  while kill -0 "$pid" 2>/dev/null && (( i < 10 )); do
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  kill -KILL -- "-$pid" "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup() {
+  kill_child
+  rm -rf "$tmp"
+}
+
+on_signal() {
+  local sig="$1"
+  trap - EXIT INT TERM HUP
+  cleanup
+  case "$sig" in
+    INT)  exit 130 ;;
+    TERM) exit 143 ;;
+    HUP)  exit 129 ;;
+    *)    exit 1 ;;
+  esac
+}
+
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
+
+# Run a command with an explicit timeout and per-file RLIMIT_FSIZE cap in its own
+# process group (via timeout), waiting interruptibly so SIGTERM/SIGINT immediately
+# terminates the active scanner or image-processing child group.
+run_limited() { # seconds, max_file_bytes, stdout_file, stderr_file, cmd...
+  local sec="$1" max_bytes="$2" out_file="$3" err_file="$4"
+  shift 4
+  local blocks=$(( (max_bytes + 511) / 512 ))
+  (( blocks < 1 )) && blocks=1
+  if [ "$err_file" = "$out_file" ]; then
+    (
+      ulimit -f "$blocks"
+      exec timeout --kill-after=5 "$sec" "$@"
+    ) >"$out_file" 2>&1 &
+  else
+    (
+      ulimit -f "$blocks"
+      exec timeout --kill-after=5 "$sec" "$@"
+    ) >"$out_file" 2>"$err_file" &
+  fi
+  active_child=$!
+  local rc=0
+  wait "$active_child" || rc=$?
+  active_child=0
+  return "$rc"
+}
 
 say() { # title, body, [image]
   echo "$1: $2"
-  command -v notify-send >/dev/null && notify-send -a "Scanner" ${3:+-i "$3"} "$1" "$2" 2>/dev/null
+  if command -v notify-send >/dev/null 2>&1; then
+    timeout --kill-after=2 3 notify-send -a "Scanner" ${3:+-i "$3"} -- "$1" "$2" >/dev/null 2>&1 || true
+  fi
   return 0
 }
 
@@ -27,40 +129,262 @@ say() { # title, body, [image]
 # on a small copy, then crops the full-size scan to that box. Keeps the whole scan when
 # nothing sensible is found, so a scan is never lost to a bad guess.
 crop_to_paper() {
-  local in="$1" out="$2" ref fuzz geo sw sh w h x y
-  if [ "$3" = glass ]; then ref="$LID"; fuzz=2.5%; else ref=white; fuzz=3%; fi
+  local in="$1" out="$2" mode="$3"
+  local ref fuzz geo sw sh w h x y in_size out_size geo_rc=0
+  local im_fsize=$(( IM_DISK_MIB * 1024 * 1024 ))
+  (( MAX_PAGE_BYTES > im_fsize )) && im_fsize="$MAX_PAGE_BYTES"
+
+  if [ ! -f "$in" ] || [ -L "$in" ]; then return 1; fi
+  in_size=$(stat -c '%s' "$in" 2>/dev/null) || return 1
+  if [ "$in_size" -le 0 ] || [ "$in_size" -gt "$MAX_PAGE_BYTES" ]; then return 1; fi
+
+  if [ "$mode" = glass ]; then ref="$LID"; fuzz=2.5%; else ref=white; fuzz=3%; fi
+
+  local -a im_limits=(
+    -limit memory "${IM_MEMORY_MIB}MiB"
+    -limit map "${IM_MAP_MIB}MiB"
+    -limit disk "${IM_DISK_MIB}MiB"
+    -limit area "${IM_AREA_MP}MP"
+    -limit width "$IM_MAX_DIM"
+    -limit height "$IM_MAX_DIM"
+    -limit list-length "$IM_LIST_LENGTH"
+    -limit time "$CROP_TIMEOUT"
+  )
+
   # Paper counts if it is grainy (the lid and the feeder backing are perfectly smooth) or if its
   # colour differs from the background. Colour alone misses white paper, which matches the lid.
-  geo=$(magick "$in" -resize 50% \
-          \( -clone 0 -colorspace gray -statistic StandardDeviation 3x3 -threshold 0.5% \
-             -filter Box -resize 25% -threshold 25% \) \
-          \( -clone 0 -resize 25% -alpha set -fuzz "$fuzz" -transparent "$ref" -alpha extract \) \
-          -delete 0 -compose Lighten -composite -compose Over -morphology Open Square:2 \
-          -shave 5x5 -bordercolor black -border 5 \
-          -format '%@ %w %h' info: 2>/dev/null | tail -1)
+  local geo_file="$tmp/geo.txt"
+  : >"$geo_file"
+  run_limited "$CROP_TIMEOUT" "$im_fsize" "$geo_file" /dev/null \
+    magick "${im_limits[@]}" "$in" -resize 50% \
+      \( -clone 0 -colorspace gray -statistic StandardDeviation 3x3 -threshold 0.5% \
+         -filter Box -resize 25% -threshold 25% \) \
+      \( -clone 0 -resize 25% -alpha set -fuzz "$fuzz" -transparent "$ref" -alpha extract \) \
+      -delete 0 -compose Lighten -composite -compose Over -morphology Open Square:2 \
+      -shave 5x5 -bordercolor black -border 5 \
+      -format '%@ %w %h' info: || geo_rc=$?
+  if [ "$geo_rc" -eq 124 ] || [ "$geo_rc" -eq 137 ] || [ "$geo_rc" -eq 153 ]; then
+    return 1
+  fi
+  if [ "$geo_rc" -eq 0 ]; then
+    geo=$(head -c 256 "$geo_file" 2>/dev/null | tail -1)
+  else
+    geo=""
+  fi
+
+  local stage="$tmp/crop-stage.jpg"
+  rm -f "$stage"
+  local cropped=0
   if [[ "$geo" =~ ^([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
     w=${BASH_REMATCH[1]}; h=${BASH_REMATCH[2]}; x=${BASH_REMATCH[3]}; y=${BASH_REMATCH[4]}
     sw=${BASH_REMATCH[5]}; sh=${BASH_REMATCH[6]}
-    if (( w * h * 100 >= sw * sh * 3 )); then
+    if (( sw > 0 && sh > 0 && w * h * 100 >= sw * sh * 3 )); then
       local x2=$(( x + w )) y2=$(( y + h )) pad=2
       # touching the ignored frame means the paper runs to the edge of the scan
       (( x <= 6 )) && x=0 || x=$(( x - pad ))
       (( y <= 6 )) && y=0 || y=$(( y - pad ))
       (( x2 >= sw - 6 )) && x2=$sw || x2=$(( x2 + pad ))
       (( y2 >= sh - 6 )) && y2=$sh || y2=$(( y2 + pad ))
-      magick "$in" -set option:crop "%[fx:w*($x2-$x)/$sw]x%[fx:h*($y2-$y)/$sh]+%[fx:w*$x/$sw]+%[fx:h*$y/$sh]" \
-        -crop '%[crop]' +repage -quality 92 "$out" 2>/dev/null && return 0
+      if run_limited "$CROP_TIMEOUT" "$im_fsize" /dev/null /dev/null \
+           magick "${im_limits[@]}" "$in" \
+             -set option:crop "%[fx:w*($x2-$x)/$sw]x%[fx:h*($y2-$y)/$sh]+%[fx:w*$x/$sw]+%[fx:h*$y/$sh]" \
+             -crop '%[crop]' +repage -quality 92 "$stage"; then
+        cropped=1
+      fi
     fi
   fi
-  magick "$in" -quality 92 "$out"
+
+  if [ "$cropped" -eq 0 ]; then
+    rm -f "$stage"
+    run_limited "$CROP_TIMEOUT" "$im_fsize" /dev/null /dev/null \
+      magick "${im_limits[@]}" "$in" -quality 92 "$stage" || return 1
+  fi
+
+  if [ ! -f "$stage" ] || [ -L "$stage" ]; then return 1; fi
+  out_size=$(stat -c '%s' "$stage" 2>/dev/null) || return 1
+  if [ "$out_size" -le 0 ] || [ "$out_size" -gt "$MAX_PAGE_BYTES" ]; then
+    rm -f "$stage"
+    return 1
+  fi
+  chmod 0600 "$stage" || return 1
+  mv -f "$stage" "$out"
+}
+
+# Atomically claim destination names in $OUT with O_CREAT|O_EXCL|O_NOFOLLOW and
+# mode 0600, then copy staged JPEGs into them. Prints one saved path per line.
+publish_scans() { # out_dir, base, max_page_bytes, max_total_bytes, staged_file...
+  /usr/bin/python3 -I -S - "$@" <<'PY'
+import errno
+import os
+import stat
+import sys
+
+out_dir = sys.argv[1]
+base = sys.argv[2]
+max_page_bytes = int(sys.argv[3])
+max_total_bytes = int(sys.argv[4])
+sources = sys.argv[5:]
+
+if not sources:
+    sys.exit(1)
+
+os.umask(0o077)
+os.makedirs(out_dir, mode=0o700, exist_ok=True)
+
+try:
+    dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+
+try:
+    st_dir = os.fstat(dir_fd)
+    if not stat.S_ISDIR(st_dir.st_mode):
+        sys.exit(1)
+    if st_dir.st_uid == os.geteuid():
+        os.fchmod(dir_fd, 0o700)
+
+    total = 0
+    for src in sources:
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_page_bytes:
+            sys.exit(1)
+        total += st.st_size
+        if total > max_total_bytes:
+            sys.exit(1)
+
+    count = len(sources)
+    claimed = []
+    for attempt in range(1, 1001):
+        stem = base if attempt == 1 else f"{base}-{attempt}"
+        names = [f"{stem}.jpg"] if count == 1 else [f"{stem}-p{i}.jpg" for i in range(1, count + 1)]
+        fds = []
+        created = []
+        collision = False
+        try:
+            for name in names:
+                fd = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                os.fchmod(fd, 0o600)
+                fds.append(fd)
+                created.append(name)
+        except FileExistsError:
+            collision = True
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ELOOP):
+                collision = True
+            else:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                for name in created:
+                    try:
+                        os.unlink(name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                sys.exit(1)
+
+        if collision:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            for name in created:
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            continue
+
+        claimed = list(zip(names, fds))
+        break
+
+    if not claimed:
+        sys.exit(1)
+
+    written = []
+    try:
+        for (name, dst_fd), src in zip(claimed, sources):
+            src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                copied = 0
+                while True:
+                    chunk = os.read(src_fd, 65536)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > max_page_bytes:
+                        raise ValueError("page exceeds limit")
+                    view = memoryview(chunk)
+                    while view:
+                        n = os.write(dst_fd, view)
+                        if n <= 0:
+                            raise OSError("short write")
+                        view = view[n:]
+                os.fchmod(dst_fd, 0o600)
+                os.fsync(dst_fd)
+            finally:
+                os.close(src_fd)
+            os.close(dst_fd)
+            written.append(name)
+    except Exception:
+        for name, dst_fd in claimed:
+            if name not in written:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        sys.exit(1)
+
+    for name in written:
+        print(os.path.join(out_dir, name))
+finally:
+    os.close(dir_fd)
+PY
 }
 
 # Test hook: scan-to-photos --crop-file IN OUT glass|feeder
-if [ "${1:-}" = --crop-file ]; then crop_to_paper "$2" "$3" "$4"; exit $?; fi
+if [ "${1:-}" = --crop-file ]; then
+  if [ $# -lt 4 ]; then exit 2; fi
+  crop_in="$2"
+  crop_out="$3"
+  crop_mode="$4"
+  [[ "$crop_in" == */* ]] || crop_in="./$crop_in"
+  if [ -L "$crop_out" ]; then exit 1; fi
+  crop_to_paper "$crop_in" "$crop_out" "$crop_mode"
+  exit $?
+fi
 
 src="${1:-auto}"
+case "$src" in
+  auto|glass|feeder) ;;
+  *) say "Scan failed" "Unknown scan source: $src"; exit 1 ;;
+esac
+
 if [ "$src" = auto ]; then
-  status=$(curl -s -m 8 "http://$HOST/eSCL/ScannerStatus" 2>/dev/null)
+  status=""
+  if [[ "$HOST" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    status_file="$tmp/status.xml"
+    : >"$status_file"
+    if run_limited "$(( STATUS_TIMEOUT + 2 ))" "$MAX_STATUS_BYTES" "$status_file" /dev/null \
+         curl -s --proto =http --max-redirs 0 --connect-timeout 5 -m "$STATUS_TIMEOUT" \
+           --max-filesize "$MAX_STATUS_BYTES" "http://$HOST/eSCL/ScannerStatus"; then
+      st_size=$(stat -c '%s' "$status_file" 2>/dev/null || echo 0)
+      if [ "$st_size" -le "$MAX_STATUS_BYTES" ]; then
+        status=$(head -c "$MAX_STATUS_BYTES" "$status_file" 2>/dev/null | tr -d '\0')
+      fi
+    fi
+  fi
   case "$status" in
     *ScannerAdfJam*)    say "Scanner jammed" "Open the feeder cover, pull the page out, press OK on the printer, then scan again."; exit 1 ;;
     *ScannerAdfLoaded*) src=feeder ;;
@@ -68,16 +392,32 @@ if [ "$src" = auto ]; then
   esac
 fi
 
-mkdir -p "$OUT" || { say "Scan failed" "Cannot create $OUT"; exit 1; }
-tmp=$(mktemp -d) || exit 1
-trap 'rm -rf "$tmp"' EXIT
+if [ -L "$OUT" ]; then say "Scan failed" "$OUT must not be a symbolic link"; exit 1; fi
+mkdir -p -m 0700 "$OUT" || { say "Scan failed" "Cannot create $OUT"; exit 1; }
+chmod 0700 "$OUT" 2>/dev/null || true
 
+scan_log="$tmp/scan.log"
+scan_rc=0
+scan_fsize="$MAX_PAGE_BYTES"
+(( MAX_TOTAL_BYTES < scan_fsize )) && scan_fsize="$MAX_TOTAL_BYTES"
 if [ "$src" = feeder ]; then
-  err=$(scanimage -d "$DEV" --source ADF --mode Color --resolution "$DPI" -x 215.9 -y 279.4 \
-          --format=png --batch="$tmp/p%03d.png" 2>&1)
+  run_limited "$SCAN_TIMEOUT" "$scan_fsize" "$scan_log" "$scan_log" \
+    scanimage -d "$DEV" --source ADF --mode Color --resolution "$DPI" -x 215.9 -y 279.4 \
+      --format=png --batch="$tmp/p%03d.png" --batch-count="$MAX_PAGES" || scan_rc=$?
 else
-  err=$(scanimage -d "$DEV" --source Flatbed --mode Color --resolution "$DPI" \
-          --format=png -o "$tmp/p001.png" 2>&1)
+  run_limited "$SCAN_TIMEOUT" "$scan_fsize" "$scan_log" "$scan_log" \
+    scanimage -d "$DEV" --source Flatbed --mode Color --resolution "$DPI" \
+      --format=png -o "$tmp/p001.png" || scan_rc=$?
+fi
+err=$(head -c "$MAX_LOG_BYTES" "$scan_log" 2>/dev/null | tr -d '\0')
+
+if [ "$scan_rc" -eq 124 ] || [ "$scan_rc" -eq 137 ]; then
+  say "Scan failed" "Scanner timed out"
+  exit 1
+fi
+if [ "$scan_rc" -eq 153 ] || [[ "$err" == *"File too large"* ]]; then
+  say "Scan failed" "Scan exceeded the size limit"
+  exit 1
 fi
 
 shopt -s nullglob
@@ -85,23 +425,60 @@ pages=("$tmp"/p*.png)
 if [ ${#pages[@]} -eq 0 ]; then
   case "$err" in
     *jam*) say "Scanner jammed" "Open the feeder cover, pull the page out, press OK on the printer, then scan again." ;;
-    *)     say "Scan failed" "$(echo "$err" | tail -1)" ;;
+    *)     say "Scan failed" "$(printf '%s\n' "$err" | tail -1)" ;;
   esac
   exit 1
 fi
+if [ "$src" != feeder ] && [ "$scan_rc" -ne 0 ]; then
+  say "Scan failed" "$(printf '%s\n' "$err" | tail -1)"
+  exit 1
+fi
+if [ ${#pages[@]} -gt "$MAX_PAGES" ]; then
+  say "Scan failed" "Too many pages (limit is $MAX_PAGES)"
+  exit 1
+fi
+
+total_bytes=0
+for p in "${pages[@]}"; do
+  if [ ! -f "$p" ] || [ -L "$p" ]; then
+    say "Scan failed" "Invalid scanned page output"
+    exit 1
+  fi
+  p_size=$(stat -c '%s' "$p" 2>/dev/null) || { say "Scan failed" "Cannot read scanned page"; exit 1; }
+  if [ "$p_size" -le 0 ] || [ "$p_size" -gt "$MAX_PAGE_BYTES" ]; then
+    say "Scan failed" "Scanned page exceeded the size limit"
+    exit 1
+  fi
+  total_bytes=$(( total_bytes + p_size ))
+  if [ "$total_bytes" -gt "$MAX_TOTAL_BYTES" ]; then
+    say "Scan failed" "Scan batch exceeded the total size limit"
+    exit 1
+  fi
+done
 
 # Optional second argument: a name for the file. Without one, the date and time is used.
-base=$(printf '%s' "${2:-}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//; s/\.jpg$//')
+base=$(printf '%s' "${2:-}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^[.-]*//; s/[-.]*$//; s/\.[Jj][Pp][Ee]\?[Gg]$//; s/[-.]*$//' | cut -c1-120)
 [ -n "$base" ] || base="scan-$(date +%F_%H-%M-%S)"
-while [ -e "$OUT/$base.jpg" ] || [ -e "$OUT/$base-p1.jpg" ]; do base="$base-2"; done
-saved=()
+
+cropped=()
 n=0
 for p in "${pages[@]}"; do
   n=$(( n + 1 ))
-  if [ ${#pages[@]} -gt 1 ]; then name="$base-p$n.jpg"; else name="$base.jpg"; fi
-  crop_to_paper "$p" "$OUT/$name" "$src" && saved+=("$OUT/$name")
+  staged=$(printf '%s/cropped-%03d.jpg' "$tmp" "$n")
+  if crop_to_paper "$p" "$staged" "$src"; then
+    cropped+=("$staged")
+  fi
 done
 
+if [ ${#cropped[@]} -eq 0 ]; then say "Scan failed" "Could not save into $OUT"; exit 1; fi
+
+saved_file="$tmp/saved.txt"
+if ! publish_scans "$OUT" "$base" "$MAX_PAGE_BYTES" "$MAX_TOTAL_BYTES" "${cropped[@]}" >"$saved_file"; then
+  say "Scan failed" "Could not save into $OUT"
+  exit 1
+fi
+
+mapfile -t saved <"$saved_file"
 if [ ${#saved[@]} -eq 0 ]; then say "Scan failed" "Could not save into $OUT"; exit 1; fi
 if [ ${#saved[@]} -eq 1 ]; then
   say "Scan saved" "$(basename "${saved[0]}") in Pictures/Scanned" "${saved[0]}"

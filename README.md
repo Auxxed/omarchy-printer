@@ -179,13 +179,14 @@ Scanning is `bin/scan-to-photos` (`scanimage` at 300 dpi, then ImageMagick finds
 - The printer is read over **plain, unencrypted IPP and eSCL**, the same way the print queue itself reaches it. That is a deliberate choice: this is read-only status (ink, paper, state) on your own network, and some printers' TLS does not work at all. A print job travels however CUPS sends it; the widget does not change that.
 - The bridge writes nothing to disk and starts only four programs, by absolute path and without a shell: `lpstat`, `ippfind`, `cancel` and `lp`. The file to print is checked first (an absolute path, a regular readable file, one of six kinds, at most 256 MiB) and handed to `lp` after `--`.
 - Whatever the printer or a job says about itself (names, messages, reasons) is treated as untrusted: bounded, stripped of markup, control and invisible characters, and only ever drawn as plain text.
-- Scans are only ever written into `Pictures/Scanned`, never over a file that is already there.
+- Scans are written privately (`0700` `Pictures/Scanned`, `0600` JPEGs) using atomic exclusive creation (`O_CREAT | O_EXCL | O_NOFOLLOW`), never over a file that is already there. Scanner status replies, feeder page counts, output bytes, ImageMagick decoded resources, and child lifetimes are all explicitly bounded.
 
 ## Tests
 
 ```
 node tests/test_printer.js
 python3 -I tests/test_bridge.py
+python3 -I tests/test_scan.py
 python3 -I tests/test_hardening.py
 ```
 

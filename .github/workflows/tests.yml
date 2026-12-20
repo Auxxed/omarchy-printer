@@ -34,6 +34,9 @@ jobs:
       - name: Bridge
         run: python -I tests/test_bridge.py -v
 
+      - name: Scan script
+        run: python -I tests/test_scan.py -v
+
       - name: Hardening
         run: python -I tests/test_hardening.py -v
 
