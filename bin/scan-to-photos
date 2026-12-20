@@ -109,10 +109,17 @@ run_limited() { # seconds, max_file_bytes, stdout_file, stderr_file, cmd...
       exec timeout --kill-after=5 "$sec" "$@"
     ) >"$out_file" 2>"$err_file" &
   fi
-  active_child=$!
+  local pid=$!
+  active_child=$pid
   local rc=0
-  wait "$active_child" || rc=$?
+  wait "$pid" || rc=$?
   active_child=0
+  # Ensure no straggler grandchildren survive in the child's process group
+  # (e.g., after timeout --kill-after on coreutils versions that only SIGKILL
+  # the direct monitored child).
+  if [ "$pid" -gt 1 ] && [ "$pid" -ne "$$" ]; then
+    kill -KILL -- "-$pid" 2>/dev/null || true
+  fi
   return "$rc"
 }
 
