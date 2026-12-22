@@ -551,5 +551,74 @@ class ScanPermissionsAndAtomicity(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
 
 
+FEEDER_STOPS = """#!/usr/bin/bash
+for arg in "$@"; do case "$arg" in --batch=*) batch="${arg#--batch=}" ;; esac; done
+echo "Scanning infinity pages, incrementing by 1, numbering from 1" >&2
+for i in $(seq 1 "$FAKE_SCAN_PAGES"); do
+  printf 'PNG-PAGE-%d' "$i" > "$(printf "$batch" "$i")"
+done
+echo "scanimage: sane_start: $FAKE_REASON" >&2
+echo "Batch terminated, $FAKE_SCAN_PAGES pages scanned" >&2
+exit "$FAKE_RC"
+"""
+
+
+class IncompleteScans(unittest.TestCase):
+    """A scan that lost pages must not read like a whole one."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = pathlib.Path(self._td.name)
+        self.fake_bin = self.tmp / "bin"
+        self.fake_bin.mkdir()
+        install_default_fakes(self.fake_bin)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def feeder(self, pages, reason, rc):
+        write_exe(self.fake_bin / "scanimage", FEEDER_STOPS)
+        env = make_env(self.tmp, self.fake_bin,
+                       {"FAKE_SCAN_PAGES": str(pages), "FAKE_REASON": reason, "FAKE_RC": str(rc)})
+        return subprocess.run([str(SCAN), "feeder", "batch"], env=env, capture_output=True, text=True, timeout=15)
+
+    def test_empty_feeder_says_so(self):
+        res = self.feeder(0, "Document feeder out of documents", 7)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Scan failed: The feeder is empty.", res.stdout.splitlines()[0])
+
+    def test_reason_is_reported_not_the_batch_summary(self):
+        res = self.feeder(0, "Error during device I/O", 9)
+        self.assertEqual(res.stdout.splitlines()[0], "Scan failed: sane_start: Error during device I/O")
+
+    def test_jam_after_some_pages(self):
+        res = self.feeder(2, "Document feeder jammed", 6)
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("Scanner jammed: 2 pages saved before the jam."), lines[0])
+        self.assertEqual(len([l for l in lines[1:] if l.endswith(".jpg")]), 2)
+
+    def test_scanner_error_after_a_page(self):
+        res = self.feeder(1, "Error during device I/O", 9)
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        self.assertIn("Scan incomplete: 1 page saved, then the scanner stopped", res.stdout)
+
+    def test_whole_batch_still_succeeds(self):
+        res = self.feeder(2, "Document feeder out of documents", 7)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("2 pages scanned", res.stdout.splitlines()[0])
+
+    def test_a_page_that_cannot_be_processed_is_reported(self):
+        write_exe(self.fake_bin / "magick", """#!/usr/bin/bash
+for a in "$@"; do case "$a" in */p002.png) exit 1 ;; esac; done
+last="${@: -1}"
+if [ "$last" = "info:" ]; then printf '100x200+10+10 400 500\\n'; exit 0; fi
+printf 'JPG' > "$last"
+""")
+        res = self.feeder(3, "Document feeder out of documents", 7)
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        self.assertIn("2 pages saved, 1 could not be processed", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

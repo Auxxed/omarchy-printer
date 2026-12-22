@@ -34,7 +34,7 @@ Panel {
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property string version: service && service.manifest && service.manifest.version
-    ? String(service.manifest.version) : "1.0.0"
+    ? String(service.manifest.version) : "1.0.2"
 
   // -------------------------------------------------------------- settings
 
