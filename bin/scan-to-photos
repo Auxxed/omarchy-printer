@@ -93,6 +93,13 @@ trap 'on_signal HUP' HUP
 # Run a command with an explicit timeout and per-file RLIMIT_FSIZE cap in its own
 # process group (via timeout), waiting interruptibly so SIGTERM/SIGINT immediately
 # terminates the active scanner or image-processing child group.
+# Going over the size limit below kills the program with SIGXFSZ, which counts
+# as a crash: it would leave a core dump and a "Process crashed" notification
+# for something this script handles. A core limit of 1 byte turns that off
+# (core(5)); the program is still stopped, never left with half a page.
+no_core=()
+if command -v prlimit >/dev/null 2>&1; then no_core=(prlimit --core=1); fi
+
 run_limited() { # seconds, max_file_bytes, stdout_file, stderr_file, cmd...
   local sec="$1" max_bytes="$2" out_file="$3" err_file="$4"
   shift 4
@@ -101,12 +108,12 @@ run_limited() { # seconds, max_file_bytes, stdout_file, stderr_file, cmd...
   if [ "$err_file" = "$out_file" ]; then
     (
       ulimit -f "$blocks"
-      exec timeout --kill-after=5 "$sec" "$@"
+      exec "${no_core[@]}" timeout --kill-after=5 "$sec" "$@"
     ) >"$out_file" 2>&1 &
   else
     (
       ulimit -f "$blocks"
-      exec timeout --kill-after=5 "$sec" "$@"
+      exec "${no_core[@]}" timeout --kill-after=5 "$sec" "$@"
     ) >"$out_file" 2>"$err_file" &
   fi
   local pid=$!
